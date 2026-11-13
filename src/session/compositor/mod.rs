@@ -67,6 +67,12 @@ pub type SharedFrameReceiver = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::
 /// frames on the GPU. Cleared when the encoder stops.
 pub type DmabufWanted = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
+/// Why the host would turn a client away now, when it would: a launch or
+/// resume request is answered with it, where the client can show it. Left
+/// to the session's start, a refusal reaches the client as a failed RTSP
+/// handshake, and Moonlight then says to check the firewall.
+pub type LaunchRefusal = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
 /// The two channel ends the session wires into the video and control streams.
 pub(crate) struct CompositorHandles {
 	pub frame_rx: SharedFrameReceiver,
@@ -81,6 +87,7 @@ pub(crate) struct CompositorHandles {
 pub struct CompositorBridge {
 	pub frame_tx: std::sync::mpsc::SyncSender<ExportedFrame>,
 	pub dmabuf_wanted: DmabufWanted,
+	pub launch_refusal: LaunchRefusal,
 	pub input_rx: calloop::channel::Channel<CompositorInputEvent>,
 }
 
@@ -92,15 +99,18 @@ pub fn bridge() -> (SessionBridge, CompositorBridge) {
 	let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(1);
 	let (input_tx, input_rx) = calloop::channel::channel();
 	let dmabuf_wanted = DmabufWanted::default();
+	let launch_refusal = LaunchRefusal::default();
 	(
 		SessionBridge {
 			frame_rx: std::sync::Arc::new(std::sync::Mutex::new(frame_rx)),
 			dmabuf_wanted: dmabuf_wanted.clone(),
+			launch_refusal: launch_refusal.clone(),
 			input_tx,
 		},
 		CompositorBridge {
 			frame_tx,
 			dmabuf_wanted,
+			launch_refusal,
 			input_rx,
 		},
 	)
@@ -135,6 +145,7 @@ impl Compositor {
 		let SessionBridge {
 			frame_rx,
 			dmabuf_wanted,
+			launch_refusal: _,
 			input_tx,
 		} = bridge;
 
@@ -185,6 +196,7 @@ impl Compositor {
 pub struct SessionBridge {
 	pub frame_rx: SharedFrameReceiver,
 	pub dmabuf_wanted: DmabufWanted,
+	pub launch_refusal: LaunchRefusal,
 	pub input_tx: calloop::channel::Sender<CompositorInputEvent>,
 }
 

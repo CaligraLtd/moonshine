@@ -149,6 +149,10 @@ impl Drop for SessionManagerInner {
 pub struct SessionManager {
 	inner: Arc<Mutex<SessionManagerInner>>,
 	stats_tx: broadcast::Sender<FrameStats>,
+	/// Where the last launch or resume request came from.
+	client_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
+	/// Why the host would turn a client away now, when it would.
+	launch_refusal: crate::session::compositor::LaunchRefusal,
 }
 
 impl SessionManager {
@@ -168,6 +172,7 @@ impl SessionManager {
 			tracing::error!("Failed to create delay shutdown token: {e:?}");
 		})?;
 
+		let launch_refusal = bridge.launch_refusal.clone();
 		let inner = SessionManagerInner {
 			compositor_config,
 			video_config,
@@ -192,7 +197,31 @@ impl SessionManager {
 		let stats_tx = inner.stats_tx.clone();
 		let inner = Arc::new(Mutex::new(inner));
 
-		Ok(Self { inner, stats_tx })
+		Ok(Self {
+			inner,
+			stats_tx,
+			client_peer: Arc::default(),
+			launch_refusal,
+		})
+	}
+
+	/// Why the host would turn a client away now, when it would.
+	pub fn launch_refusal(&self) -> Option<String> {
+		self.launch_refusal
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.clone()
+	}
+
+	/// Record the address a launch or resume request came from, so the host
+	/// can say who the session it is about to start belongs to.
+	pub fn note_client_peer(&self, peer: Option<std::net::SocketAddr>) {
+		*self.client_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = peer;
+	}
+
+	/// The address the last launch or resume request came from.
+	pub fn client_peer(&self) -> Option<std::net::SocketAddr> {
+		*self.client_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
 	/// Returns a receiver for per-frame encoding statistics.

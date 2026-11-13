@@ -190,6 +190,7 @@ impl Webserver {
 																mac_address.clone(),
 																false,
 																None,
+																None,
 															)
 														}),
 													)
@@ -251,6 +252,7 @@ impl Webserver {
 									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
 								tracing::trace!("Accepted TLS connection from {address}.");
 
+								let peer_address = Some(unmap_v4_mapped(address));
 								let address = connection.local_addr().ok().map(unmap_v4_mapped);
 								let mac_address = if let Some(address) = address {
 									get_mac_address(address.ip()).unwrap_or(None)
@@ -289,6 +291,7 @@ impl Webserver {
 																mac_address.clone(),
 																true,
 																peer_cert_fingerprint.clone(),
+																peer_address,
 															)
 														}),
 													)
@@ -320,6 +323,7 @@ impl Webserver {
 		mac_address: Option<String>,
 		https: bool,
 		peer_cert_fingerprint: Option<String>,
+		peer_address: Option<SocketAddr>,
 	) -> Result<Response<Full<Bytes>>, Infallible> {
 		let params = request.uri().query().map(parse_query).unwrap_or_default();
 
@@ -355,12 +359,14 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
+					self.session_manager.note_client_peer(peer_address);
 					self.launch(params, local_address).await
 				},
 				(&Method::GET, "/resume") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
+					self.session_manager.note_client_peer(peer_address);
 					self.resume(params, local_address).await
 				},
 				(&Method::GET, "/cancel") => {
@@ -512,6 +518,10 @@ impl Webserver {
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 	) -> Response<Full<Bytes>> {
+		if let Some(message) = self.session_manager.launch_refusal() {
+			tracing::info!(target: "composer::moonlight", "moonlight: refused a launch request: {message}");
+			return xml_error(503, &message);
+		}
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
 			None => {
@@ -692,6 +702,10 @@ impl Webserver {
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 	) -> Response<Full<Bytes>> {
+		if let Some(message) = self.session_manager.launch_refusal() {
+			tracing::info!(target: "composer::moonlight", "moonlight: refused a resume request: {message}");
+			return xml_error(503, &message);
+		}
 		let remote_input_key = match params.remove("rikey") {
 			Some(remote_input_key) => remote_input_key,
 			None => {
