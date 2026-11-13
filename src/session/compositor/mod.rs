@@ -174,7 +174,7 @@ impl Compositor {
 			input_tx,
 			encoders,
 		};
-		launched.send_launch(context.width, context.height, context.refresh_rate)?;
+		launched.send_launch(None, context.width, context.height, context.refresh_rate)?;
 		Ok(launched)
 	}
 }
@@ -209,16 +209,19 @@ impl LaunchedCompositor {
 
 	/// Adopt a different size after launch. A client that takes over a
 	/// running session resumes without a `mode`, so its size is first known
-	/// from its RTSP ANNOUNCE.
-	pub(crate) fn relaunch(&self, width: u32, height: u32, refresh_rate: u32) -> Result<(), ()> {
-		self.send_launch(width, height, refresh_rate)
+	/// from its RTSP ANNOUNCE, and so is the codec, which decides how large
+	/// the stream may be.
+	pub(crate) fn relaunch(&self, codec: VideoFormat, width: u32, height: u32, refresh_rate: u32) -> Result<(), ()> {
+		self.send_launch(Some(codec), width, height, refresh_rate)
 	}
 
 	/// Tell the host to adopt a size. The encoders cap the frame size; the
 	/// output follows so the picture the client receives is the whole
-	/// desktop, only smaller.
-	fn send_launch(&self, width: u32, height: u32, refresh_rate: u32) -> Result<(), ()> {
-		let (width, height) = self.encoders.fit_size(VideoFormat::H264, width, height);
+	/// desktop, only smaller. `codec` is `None` until the client has
+	/// negotiated one, and the size is then fitted to H.264, which every
+	/// client can fall back to.
+	fn send_launch(&self, codec: Option<VideoFormat>, width: u32, height: u32, refresh_rate: u32) -> Result<(), ()> {
+		let (width, height) = self.fitted_size(codec, width, height);
 		self.input_tx
 			.send(CompositorInputEvent::SessionStarted(CompositorLaunch {
 				width,
@@ -226,6 +229,12 @@ impl LaunchedCompositor {
 				refresh_rate,
 			}))
 			.map_err(|_| tracing::error!("Compositor is gone; cannot launch the session."))
+	}
+
+	/// The size a launch for `width` x `height` asks the host for.
+	pub(crate) fn fitted_size(&self, codec: Option<VideoFormat>, width: u32, height: u32) -> (u32, u32) {
+		self.encoders
+			.fit_size(codec.unwrap_or(VideoFormat::H264), width, height)
 	}
 
 	pub(crate) fn hdr(&self) -> bool {

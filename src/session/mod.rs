@@ -230,11 +230,16 @@ impl LaunchedSession {
 			hdr_metadata_rx,
 		} = self;
 
-		// The ANNOUNCE is the client's own word on its viewport; when it differs
-		// from the launch (a client that took over a session resumes without a
-		// size), the output follows the ANNOUNCE.
-		if (video_ctx.width, video_ctx.height) != context.resolution || video_ctx.fps != context.refresh_rate {
-			launched_compositor.relaunch(video_ctx.width, video_ctx.height, video_ctx.fps)?;
+		// The ANNOUNCE is the client's own word on its viewport and its codec.
+		// When the size differs from the launch (a client that took over a
+		// session resumes without one), or the codec takes a larger picture
+		// than the H.264 limit the launch was fitted to, the output follows
+		// the ANNOUNCE.
+		let codec = video_ctx.video_format;
+		let launched = launched_compositor.fitted_size(None, context.resolution.0, context.resolution.1);
+		let announced = launched_compositor.fitted_size(Some(codec), video_ctx.width, video_ctx.height);
+		if announced != launched || video_ctx.fps != context.refresh_rate {
+			launched_compositor.relaunch(codec, video_ctx.width, video_ctx.height, video_ctx.fps)?;
 		}
 
 		// The compositor reports the *effective* HDR: false when HDR was requested
