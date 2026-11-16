@@ -44,6 +44,7 @@ impl VideoPipeline {
 		idr_rx: broadcast::Receiver<()>,
 		invalidate_rx: broadcast::Receiver<(u32, u32)>,
 		reset_rx: broadcast::Receiver<()>,
+		loss: Arc<super::link::LossReports>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		start_notify: Arc<Notify>,
@@ -67,6 +68,7 @@ impl VideoPipeline {
 					idr_rx,
 					invalidate_rx,
 					reset_rx,
+					loss,
 					stop,
 					start_notify,
 					stats_tx,
@@ -90,6 +92,7 @@ fn run(
 	mut idr_rx: broadcast::Receiver<()>,
 	mut invalidate_rx: broadcast::Receiver<(u32, u32)>,
 	mut reset_rx: broadcast::Receiver<()>,
+	loss: Arc<super::link::LossReports>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	start_notify: Arc<Notify>,
 	stats_tx: broadcast::Sender<FrameStats>,
@@ -148,8 +151,25 @@ fn run(
 
 	// The first frame a client sees must be a keyframe.
 	encoder.request_keyframe();
+	// A key frame has been asked of the encoder and has not come out yet.
+	let mut key_frame_due = true;
+	let mut key_quantiser = super::link::KeyFrameQuantiser::default();
+	let mut still = super::link::StillPicture::default();
+	let mut soft = super::link::SoftPicture::new(Instant::now());
+	let mut coded_soft = false;
 
-	while !stop.is_shutdown_triggered() {
+	let mut link = super::link::LinkFollower::new(
+		fitted_bitrate(encoders.as_ref(), &context),
+		config.fec_percentage,
+		// More parity for a link that loses packets and takes the bitrate.
+		std::env::var_os("COMPOSER_MOONLIGHT_NO_PARITY_STEPS").is_none(),
+		Instant::now(),
+	);
+
+	let mut key_frame_owed = false;
+	let mut last_key_frame: Option<Instant> = None;
+
+	'frames: while !stop.is_shutdown_triggered() {
 		// A timeout rather than a blocking receive, so a stopped session lets
 		// go of the shared receiver even when the compositor sends nothing.
 		let frame = match frame_rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -167,42 +187,182 @@ fn run(
 			frame_number = 0;
 			sequence_number = 0;
 			encoder.request_keyframe();
+			key_frame_due = true;
 		}
 
 		if idr_rx.try_recv().is_ok() {
+			summary.key_frames_asked += 1;
+			link.key_frame_asked();
+			key_frame_owed = true;
+		}
+		// One key frame at a time: the request that follows a key frame at
+		// once is for the same loss, and is answered when the last has had
+		// time to arrive.
+		if key_frame_owed && last_key_frame.is_none_or(|sent: Instant| sent.elapsed() >= super::link::KEY_FRAME_GAP) {
+			key_frame_owed = false;
 			encoder.request_keyframe();
+			key_frame_due = true;
 		}
 
-		if let Ok((first_lost, _last_lost)) = invalidate_rx.try_recv() {
+		// Every report since the last frame: the oldest lost frame is the
+		// one the encoder goes back past.
+		let mut first_lost = None;
+		while let Ok((first, _last)) = invalidate_rx.try_recv() {
+			first_lost = Some(first_lost.map_or(first, |earliest: u32| earliest.min(first)));
+		}
+		if let Some(first_lost) = first_lost {
 			encoder.invalidate_reference_frames(u64::from(first_lost));
+			summary.invalidations += 1;
+		}
+
+		let heard = loss.take();
+		if heard.reports > 0 {
+			tracing::debug!(
+				target: "composer::moonlight",
+				blocks = heard.reports,
+				lost_packets = heard.lost_packets,
+				lost_frames = heard.lost_frames,
+				"moonlight client reported loss"
+			);
+		}
+		if let Some(change) = link.poll(Instant::now(), heard) {
+			// Under composer's name: this is what a session's log is read
+			// for, and the default filter keeps this crate to warnings.
+			tracing::info!(
+				target: "composer::moonlight",
+				"moonlight link: the client {}lost {} of {} packets and {} of {} frames, round trip {} ms (shortest {}); bitrate {:.1} Mbit/s, {}% parity",
+				if change.silent { "said nothing for 2 s and " } else { "" },
+				change.lost,
+				change.sent,
+				change.lost_frames,
+				change.frames,
+				change.round_trip_ms,
+				change.shortest_round_trip_ms,
+				f64::from(change.bitrate_bps) / 1e6,
+				change.parity_percent
+			);
+			encoder.set_bitrate_ceiling(change.bitrate_bps);
+			loss.set_pace(link.pace_bps());
+		}
+
+		// Held under what the client asked for, the stream leaves out the
+		// frames that would not fit. The compositor sends a still picture's
+		// last frame again, so the one left out is not the last word.
+		if !link.may_send(Instant::now()) {
+			summary.left_out += 1;
+			soft.left_out();
+			continue;
+		}
+		// Nor is a frame coded while the sender still has frames to send:
+		// what waits there is latency nothing else sees. The encoder was
+		// never behind while 128 frames could queue for a sender that was.
+		let queued = packet_tx.max_capacity() - packet_tx.capacity();
+		summary.most_queued = summary.most_queued.max(queued);
+		if queued > MOST_QUEUED_FRAMES {
+			summary.left_out += 1;
+			soft.left_out();
+			continue;
 		}
 
 		let channel_wait = frame.created_at.elapsed();
 
-		let (convert, encode, encoded) = if let Some(dmabuf) = frame.dmabuf.as_ref() {
-			let encode_started = Instant::now();
-			match encoder.encode_dmabuf(dmabuf) {
-				Ok(encoded) => (std::time::Duration::ZERO, encode_started.elapsed(), encoded),
-				Err(e) => {
-					tracing::warn!("Failed to encode a dma-buf frame ({e}); reading frames back instead.");
-					dmabuf_wanted.set(false);
-					encoder.request_keyframe();
-					continue;
-				},
-			}
+		// Held under what the client asked for with frames left out, the
+		// picture is coded soft until it stops (`SoftPicture`), where the
+		// encoder can.
+		let want_soft =
+			frame.dmabuf.is_some() && soft.frame(frame.repeat, link.held(), link.allowance(), Instant::now());
+		if want_soft != coded_soft {
+			coded_soft = encoder.set_soft(want_soft) && want_soft;
+		}
+		summary.soft += u32::from(coded_soft);
+
+		// A key frame is coded at a quantiser of its own, for its size
+		// (`KeyFrameQuantiser`). An encoder that cannot leaves it to its
+		// rate control.
+		let key_frame_target = super::link::KeyFrameQuantiser::target_bytes(link.bitrate_bps());
+		let mut key_frame_quantiser = key_quantiser.quantiser(key_frame_target);
+		let key_frame_held = key_frame_due && encoder.set_refresh_quality(Some(key_frame_quantiser));
+		// A picture that has stopped changing is made finer in steps
+		// (`StillPicture`), where the encoder can.
+		let still_step = if frame.repeat && !key_frame_due {
+			still
+				.repeat(link.bitrate_bps(), Instant::now())
+				.filter(|quantiser| encoder.set_refresh_quality(Some(*quantiser)))
 		} else {
-			let encode_started = Instant::now();
-			match encoder.encode_bgra(&frame) {
-				Ok((encoded, convert)) => (convert, encode_started.elapsed().saturating_sub(convert), encoded),
-				Err(e) => {
-					tracing::error!("Failed to encode a frame: {e}");
-					continue;
-				},
-			}
+			None
 		};
+		let held = key_frame_held || still_step.is_some();
+
+		let mut coded_again = false;
+		let (convert, encode, encoded) = loop {
+			let coded = if let Some(dmabuf) = frame.dmabuf.as_ref() {
+				let encode_started = Instant::now();
+				match encoder.encode_dmabuf(dmabuf) {
+					Ok(encoded) => (std::time::Duration::ZERO, encode_started.elapsed(), encoded),
+					Err(e) => {
+						tracing::warn!("Failed to encode a dma-buf frame ({e}); reading frames back instead.");
+						dmabuf_wanted.set(false);
+						if held {
+							encoder.set_refresh_quality(None);
+						}
+						encoder.request_keyframe();
+						key_frame_due = true;
+						continue 'frames;
+					},
+				}
+			} else {
+				let encode_started = Instant::now();
+				match encoder.encode_bgra(&frame) {
+					Ok((encoded, convert)) => (convert, encode_started.elapsed().saturating_sub(convert), encoded),
+					Err(e) => {
+						tracing::error!("Failed to encode a frame: {e}");
+						if held {
+							encoder.set_refresh_quality(None);
+						}
+						continue 'frames;
+					},
+				}
+			};
+			// A key frame is coded at what the last one says, and the last
+			// one may have been of an empty desktop: the first key frame of
+			// a scroll came out at 328 and 332 kB against 150, in the
+			// seconds a link held to 5 Mbit/s was being found out. One that
+			// is over twice its size is not sent. It is coded again, as a
+			// key frame, at what its own size says.
+			let bytes = coded.2.data.len();
+			if key_frame_held
+				&& !coded_again
+				&& coded.2.is_key_frame
+				&& bytes > key_frame_target * 2
+				&& key_frame_quantiser < 51
+			{
+				coded_again = true;
+				key_quantiser.learn(key_frame_quantiser, bytes);
+				key_frame_quantiser = key_quantiser.quantiser(key_frame_target);
+				encoder.request_keyframe();
+				encoder.set_refresh_quality(Some(key_frame_quantiser));
+				summary.key_frames_coded_again += 1;
+				continue;
+			}
+			break coded;
+		};
+		if held {
+			encoder.set_refresh_quality(None);
+		}
 
 		if encoded.data.is_empty() {
 			continue;
+		}
+		match still_step {
+			Some(quantiser) => still.refined(quantiser, encoded.data.len(), link.bitrate_bps(), Instant::now()),
+			None if !frame.repeat || encoded.is_key_frame => still.content(encoder.quality()),
+			None => {},
+		}
+		if encoded.is_key_frame {
+			key_frame_due = false;
+			if key_frame_held {
+				key_quantiser.learn(key_frame_quantiser, encoded.data.len());
+			}
 		}
 
 		frame_number += 1;
@@ -215,7 +375,7 @@ fn run(
 			encoded.is_key_frame,
 			context.packet_size,
 			context.minimum_fec_packets,
-			config.fec_percentage,
+			link.parity_percent(),
 			frame_number,
 			&mut sequence_number,
 			rtp_timestamp,
@@ -229,11 +389,24 @@ fn run(
 		};
 
 		let encoded_bytes = encoded.data.len();
+		let packets = batch.shard_count() as u32;
+		link.bytes_sent(batch.as_bytes().len());
+		if coded_soft {
+			soft.sent(batch.as_bytes().len());
+		}
 		if packet_tx.blocking_send(batch).is_err() {
 			tracing::debug!("Packet handler is gone; stopping the encoder.");
 			break;
 		}
+		link.packets_sent(packets);
 
+		summary.packets += packets;
+		summary.key_frames += u32::from(encoded.is_key_frame);
+		if encoded.is_key_frame {
+			last_key_frame = Some(Instant::now());
+			summary.largest_key_frame = summary.largest_key_frame.max(encoded_bytes);
+		}
+		summary.largest = summary.largest.max(encoded_bytes);
 		summary.record(channel_wait, convert, encode, packetize, encoded_bytes);
 
 		let _ = stats_tx.send(FrameStats {
@@ -268,6 +441,17 @@ impl Drop for DmabufWantedGuard {
 	}
 }
 
+/// The bitrate the client asked for, fitted to the stream cap as the
+/// encoder's is.
+fn fitted_bitrate(encoders: &dyn EncoderFactory, context: &VideoStreamContext) -> u32 {
+	encoders.fit_bitrate(
+		context.video_format,
+		context.bitrate as u32,
+		context.width,
+		context.height,
+	)
+}
+
 fn create_encoder(
 	encoders: &dyn EncoderFactory,
 	context: &VideoStreamContext,
@@ -282,11 +466,33 @@ fn create_encoder(
 	})
 }
 
+/// How many frames may wait for the sender when another is coded.
+const MOST_QUEUED_FRAMES: usize = 2;
+
 /// Rolling per-interval counters behind the periodic log line.
 struct StreamSummary {
 	since: Instant,
 	frames: u32,
 	bytes: usize,
+	/// Packets on the wire, parity included.
+	packets: u32,
+	key_frames: u32,
+	/// The largest frame, in bytes before it was packed, and the largest
+	/// key frame.
+	largest: usize,
+	largest_key_frame: usize,
+	/// Times the client asked for a key frame, and times it named frames
+	/// it could not decode.
+	key_frames_asked: u32,
+	invalidations: u32,
+	/// Frames not coded because the stream is held under what was asked.
+	left_out: u32,
+	/// Frames coded soft.
+	soft: u32,
+	/// Key frames that came out over twice their size and were coded again.
+	key_frames_coded_again: u32,
+	/// The most frames that waited for the sender when one was to be coded.
+	most_queued: usize,
 	wait: std::time::Duration,
 	convert: std::time::Duration,
 	encode: std::time::Duration,
@@ -303,6 +509,16 @@ impl StreamSummary {
 			since: Instant::now(),
 			frames: 0,
 			bytes: 0,
+			packets: 0,
+			key_frames: 0,
+			largest: 0,
+			largest_key_frame: 0,
+			key_frames_asked: 0,
+			invalidations: 0,
+			left_out: 0,
+			soft: 0,
+			key_frames_coded_again: 0,
+			most_queued: 0,
 			wait: std::time::Duration::ZERO,
 			convert: std::time::Duration::ZERO,
 			encode: std::time::Duration::ZERO,
@@ -335,6 +551,22 @@ impl StreamSummary {
 		let per_frame = |total: std::time::Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
 		self.latencies.sort_unstable();
 		let percentile = |p: usize| self.latencies[(self.latencies.len() - 1) * p / 100];
+		// Under composer's name, as the link's lines are: the default
+		// filter keeps this crate to warnings.
+		tracing::debug!(
+			target: "composer::moonlight",
+			"moonlight video: {} packets, {} key frames (largest {} kB, {} coded again), largest frame {} kB, the client asked for a key frame {} times and named lost frames {} times, {} frames left out and {} coded soft, up to {} waiting to be sent",
+			self.packets,
+			self.key_frames,
+			self.largest_key_frame / 1000,
+			self.key_frames_coded_again,
+			self.largest / 1000,
+			self.key_frames_asked,
+			self.invalidations,
+			self.left_out,
+			self.soft,
+			self.most_queued,
+		);
 		tracing::info!(
 			"video: {:.1} fps, {:.1} Mbit/s, per frame wait {:.1} ms, convert {:.1} ms, encode {:.1} ms, packetize {:.1} ms, latency p50 {} ms p99 {} ms",
 			f64::from(self.frames) / elapsed.as_secs_f64(),

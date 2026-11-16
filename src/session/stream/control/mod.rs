@@ -37,6 +37,9 @@ impl Default for ControlStreamConfig {
 
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
+/// The least time before a reliable control packet is sent again, in ms.
+const CONTROL_RESEND_FLOOR_MS: u32 = 200;
+
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
 
 #[repr(u16)]
@@ -94,11 +97,21 @@ enum ControlMessage<'a> {
 	FrameStats,
 	InputData(&'a [u8]),
 	RequestIdrFrame,
-	InvalidateReferenceFrames { first: u32, last: u32 },
+	InvalidateReferenceFrames {
+		first: u32,
+		last: u32,
+	},
 	StartB,
 	RumbleTriggers,
 	SetMotionEvent,
-	SetRgbLed,
+	/// From a client, type 0x5502 is not the host's "set RGB LED" but the
+	/// state of one block of a frame that lost packets: how many packets
+	/// were missing among those that had arrived, and whether the block
+	/// could be rebuilt.
+	FrameFecStatus {
+		missing: u16,
+		rebuilt: bool,
+	},
 	SetTriggerEffect,
 }
 
@@ -188,7 +201,27 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::HdrMode => Ok(Self::HdrMode),
 			ControlMessageType::RumbleTriggers => Ok(Self::RumbleTriggers),
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),
-			ControlMessageType::SetRgbLed => Ok(Self::SetRgbLed),
+			ControlMessageType::SetRgbLed => {
+				// `SS_FRAME_FEC_STATUS`, big-endian, after the 4-byte header:
+				// frame index (4), highest received sequence number (2), next
+				// contiguous (2), missing before the highest (2), total data
+				// packets (2), total parity (2), received data (2), received
+				// parity (2), parity percent, block index, block count. Moonlight
+				// sends one for a block it rebuilt from parity and one for a
+				// block it gave up on. A short body is a report of nothing.
+				let field = |at: usize| {
+					buffer
+						.get(4 + at..6 + at)
+						.map_or(0, |bytes| u16::from_be_bytes(bytes.try_into().unwrap()))
+				};
+				// Received against sent says nothing of what was lost: a block
+				// is done as soon as enough of it has arrived, and the parity
+				// still on its way then reads as missing.
+				Ok(Self::FrameFecStatus {
+					missing: field(8),
+					rebuilt: field(14).saturating_add(field(16)) >= field(10),
+				})
+			},
 			ControlMessageType::SetTriggerEffect => Ok(Self::SetTriggerEffect),
 		}
 	}
@@ -489,6 +522,16 @@ async fn run_control_loop(
 		{
 			Ok(Some(Event::Connect { peer_id, .. })) => {
 				connected_peer = Some(peer_id);
+				// `tokio-enet` sends a reliable packet again after no less
+				// than this, where ENet proper goes by the round trip, and
+				// its default is 5 s: 5, 10 and 20 s later, and at 30 s the
+				// peer is given up. Four packets lost in a row on the way
+				// to the client ended the session, on a link held to
+				// 5 Mbit/s and on one losing 5% of its packets. At 200 ms
+				// it is eight tries in the same 30 s.
+				if let Some(peer) = host.peer_mut(peer_id) {
+					peer.set_timeout(0, CONTROL_RESEND_FLOOR_MS, 0);
+				}
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				// The client is gone. End the session rather than waiting out the
@@ -554,6 +597,15 @@ async fn run_control_loop(
 					},
 					ControlMessage::Ping => {
 						stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
+						// The round trip ENet measures to this peer, from its own
+						// pings: the way to the client is the one the video is on.
+						let round_trip_ms = connected_peer
+							.and_then(|peer_id| host.peer(peer_id))
+							.map_or(0, |peer| peer.round_trip_time());
+						video_handle.client_ping(round_trip_ms);
+					},
+					ControlMessage::FrameFecStatus { missing, rebuilt } => {
+						video_handle.loss_report(missing, rebuilt);
 					},
 					ControlMessage::InputData(event) => {
 						let _ = input_handler.handle_raw_input(event).await;

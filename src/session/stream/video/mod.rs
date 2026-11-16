@@ -10,6 +10,7 @@ use crate::session::manager::SessionShutdownReason;
 
 pub mod encoder;
 mod gso_socket;
+mod link;
 mod packetizer;
 mod pipeline;
 mod shard_batch;
@@ -191,6 +192,8 @@ pub(crate) struct VideoStreamHandle {
 	/// `[first, last]` client frame-index range the client could not decode.
 	invalidate_tx: broadcast::Sender<(u32, u32)>,
 	reset_tx: broadcast::Sender<()>,
+	/// What the client's loss reports add up to, for the encoder thread.
+	loss: Arc<link::LossReports>,
 }
 
 impl VideoStreamHandle {
@@ -202,6 +205,18 @@ impl VideoStreamHandle {
 		// a permit so the next notified().await completes immediately.
 		self.notify.notify_one();
 		self.notify.notify_one();
+	}
+
+	/// The client's report of one block of a frame that lost packets:
+	/// `missing` of those that had arrived were skipped, and the block was
+	/// rebuilt from parity or given up on.
+	pub fn loss_report(&self, missing: u16, rebuilt: bool) {
+		self.loss.report(missing, rebuilt);
+	}
+
+	/// The client's periodic ping came in.
+	pub fn client_ping(&self, round_trip_ms: u32) {
+		self.loss.ping(round_trip_ms);
 	}
 
 	/// Request an IDR (key) frame from the encoder.
@@ -315,8 +330,10 @@ impl VideoStream {
 		// Packet channel.
 		let (packet_tx, packet_rx) = mpsc::channel::<ShardBatch>(128);
 
+		let loss = Arc::new(link::LossReports::default());
+
 		// Spawn packet handler — gated behind start_notify.
-		spawn_handle_video_packets(packet_rx, socket, start_notify.clone(), stop.clone());
+		spawn_handle_video_packets(packet_rx, socket, loss.clone(), start_notify.clone(), stop.clone());
 
 		// Spawn pipeline thread — gated behind start_notify.
 		VideoPipeline::new(
@@ -331,6 +348,7 @@ impl VideoStream {
 			idr_tx.subscribe(),
 			invalidate_tx.subscribe(),
 			reset_tx.subscribe(),
+			loss.clone(),
 			stop.clone(),
 			hdr_metadata_tx,
 			start_notify.clone(),
@@ -343,6 +361,7 @@ impl VideoStream {
 			idr_tx,
 			invalidate_tx,
 			reset_tx,
+			loss,
 		})
 	}
 }
@@ -350,6 +369,7 @@ impl VideoStream {
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<ShardBatch>,
 	socket: UdpGsoSocket,
+	link: Arc<link::LossReports>,
 	start: Arc<Notify>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 ) {
@@ -378,7 +398,7 @@ fn spawn_handle_video_packets(
 								// Sends are wrapped in wrap_cancel so a socket that
 								// stops draining cannot block session shutdown.
 								match stop_session_manager
-									.wrap_cancel(socket.send_batch(&batch, addr))
+									.wrap_cancel(socket.send_batch(&batch, addr, link.pace()))
 									.await
 								{
 									Ok(failed_chunks) => {

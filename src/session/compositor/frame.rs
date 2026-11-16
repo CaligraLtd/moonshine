@@ -112,6 +112,9 @@ pub struct ExportedFrame {
 	pub height: u32,
 	/// When the compositor produced it, for the channel-wait statistic.
 	pub created_at: Instant,
+	/// The picture of the frame before, sent again because nothing has
+	/// changed: what the encoder may spend on making it finer.
+	pub repeat: bool,
 }
 
 /// A frame that stays on the GPU: a single-plane dma-buf the compositor

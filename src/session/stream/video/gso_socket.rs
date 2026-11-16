@@ -31,6 +31,21 @@ pub(crate) struct UdpGsoSocket {
 	udp_state: UdpSocketState,
 }
 
+/// How many packets of a frame go out at once, and how many more each
+/// `PACE` after that. A key frame of 2560x1664 at 45 Mbit/s is 430 to 530 kB,
+/// 450 packets and their parity: sent in one burst, over a link that drops
+/// one packet in twenty it almost never arrived whole, and the client asked
+/// for another two to nine times a second. An ordinary frame at that bitrate
+/// is about 100 packets and waits a millisecond or two.
+const UNPACED_SHARDS: usize = 64;
+const PACED_SHARDS: usize = 32;
+const PACE: std::time::Duration = std::time::Duration::from_millis(1);
+/// The most parts a frame's packets after the first burst are sent in.
+const PACED_SENDS: usize = 4;
+/// How many packets go out at once when the stream is held to a rate: few
+/// enough for the queue of a link too slow for the stream.
+const SLOW_SHARDS: usize = 8;
+
 impl UdpGsoSocket {
 	/// Bind a socket to `address:port` and initialize its GSO state.
 	pub async fn new(address: &str, port: u16) -> Result<Self, ()> {
@@ -69,9 +84,12 @@ impl UdpGsoSocket {
 	///
 	/// GSO availability is re-checked on every call: quinn-udp disables it at
 	/// runtime if the kernel or NIC rejects a segmented send.
-	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
+	///
+	/// `pace_bps` spreads the batch at that many bits a second; 0 leaves it
+	/// to `UNPACED_SHARDS` and `PACED_SHARDS`.
+	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr, pace_bps: u32) -> u32 {
 		if self.udp_state.max_gso_segments() > 1 {
-			self.send_batch_gso(batch, addr).await
+			self.send_batch_gso(batch, addr, pace_bps).await
 		} else {
 			self.send_shards(batch.as_bytes(), batch.shard_size(), addr).await;
 			0
@@ -82,15 +100,42 @@ impl UdpGsoSocket {
 	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
 	/// `send` masks every error except `WouldBlock` as success, silently
 	/// discarding the batch.
-	async fn send_batch_gso(&self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
+	async fn send_batch_gso(&self, batch: &ShardBatch, addr: std::net::SocketAddr, pace_bps: u32) -> u32 {
 		let shard_size = batch.shard_size();
 		if shard_size == 0 {
 			return 0;
 		}
 		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
 
+		// A frame goes out as fast as the socket takes it up to
+		// `UNPACED_SHARDS`, and `PACED_SHARDS` every millisecond from there.
+		// Held to a rate, it goes `SLOW_SHARDS` at a time with the wait
+		// that many bytes take at that rate.
+		// What is left after the first `UNPACED_SHARDS` goes in at most
+		// `PACED_SENDS` parts, so that a large frame is still out well
+		// inside a frame time: at a fixed 32 packets a millisecond, with a
+		// sleep that takes nearer two, a frame of 280 packets took 14 ms of
+		// the 16.7 there are, the frames behind it queued, and a key press
+		// showed up to 2.2 s late.
+		let shards = batch.as_bytes().len() / shard_size;
+		let paced = shards
+			.saturating_sub(UNPACED_SHARDS)
+			.div_ceil(PACED_SENDS)
+			.clamp(PACED_SHARDS, UNPACED_SHARDS);
+		let segments_per_send = segments_per_send.min(if pace_bps > 0 { SLOW_SHARDS } else { paced });
+		let mut sent_shards = 0;
 		let mut failed_chunks = 0u32;
+		let mut owed = std::time::Duration::ZERO;
 		for chunk in batch.as_bytes().chunks(segments_per_send * shard_size) {
+			if pace_bps > 0 {
+				if !owed.is_zero() {
+					tokio::time::sleep(owed).await;
+				}
+				owed = std::time::Duration::from_secs_f64(chunk.len() as f64 * 8.0 / f64::from(pace_bps));
+			} else if sent_shards >= UNPACED_SHARDS {
+				tokio::time::sleep(PACE).await;
+			}
+			sent_shards += chunk.len() / shard_size;
 			let transmit = Transmit {
 				destination: addr,
 				ecn: None,
