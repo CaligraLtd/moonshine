@@ -63,9 +63,14 @@ pub(crate) struct CompositorReady {
 /// encoder thread holds the lock for as long as it runs.
 pub type SharedFrameReceiver = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<ExportedFrame>>>;
 
-/// Set by the encoder once it can import dma-bufs; the host then leaves
-/// frames on the GPU. Cleared when the encoder stops.
-pub type DmabufWanted = std::sync::Arc<std::sync::atomic::AtomicBool>;
+/// Whether the encoder imports dma-bufs: `0` undecided (before the encoder
+/// opens), `1` pixels (software encoder or runtime dma-buf import fallback),
+/// `2` dma-bufs.
+pub const DMABUF_UNDECIDED: u8 = 0;
+pub const DMABUF_PIXELS: u8 = 1;
+pub const DMABUF_WANTED: u8 = 2;
+
+pub type DmabufWanted = std::sync::Arc<std::sync::atomic::AtomicU8>;
 
 /// Why the host would turn a client away now, when it would: a launch or
 /// resume request is answered with it, where the client can show it. Left

@@ -1,14 +1,25 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use rtsp_types::Method;
 use rtsp_types::headers;
 use rtsp_types::headers::Transport;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_RTSP_CONNECTIONS: usize = 32;
+const MAX_RTSP_MESSAGE_BYTES: usize = 64 * 1024;
+const RTSP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_VIDEO_DIMENSION: u32 = 16384;
+const MIN_VIDEO_PACKET_SIZE: usize = 17;
+const MAX_VIDEO_PACKET_SIZE: usize = 65000;
 
 use crate::ShutdownReason;
 use crate::session::manager::SessionManager;
@@ -56,7 +67,14 @@ impl RtspServer {
 		control_config: ControlStreamConfig,
 		session_manager: SessionManager,
 		shutdown: ShutdownManager<ShutdownReason>,
-	) -> Self {
+	) -> Result<Self, ()> {
+		let ip = address
+			.parse::<IpAddr>()
+			.map_err(|e| tracing::error!("Failed to parse address '{}': {}", address, e))?;
+		let socket_addr = SocketAddr::new(ip, rtsp_port);
+		let listener = bind_rtsp_listener(socket_addr)
+			.map_err(|e| tracing::error!("Failed to bind to address {}: {}", socket_addr, e))?;
+
 		let server = Self {
 			address,
 			rtsp_port,
@@ -66,35 +84,43 @@ impl RtspServer {
 			session_manager,
 		};
 
+		let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_RTSP_CONNECTIONS));
 		tokio::spawn({
 			let server = server.clone();
+			let shutdown_inner = shutdown.clone();
 			async move {
 				let _ = shutdown
 					.wrap_cancel(shutdown.wrap_trigger_shutdown(ShutdownReason::RtspShutdown, {
 						let server = server.clone();
 						async move {
-							let ip = server
-								.address
-								.parse::<IpAddr>()
-								.map_err(|e| tracing::error!("Failed to parse address '{}': {}", server.address, e))?;
-							let socket_addr = SocketAddr::new(ip, server.rtsp_port);
-							let listener = TcpListener::bind(socket_addr)
-								.await
-								.map_err(|e| tracing::error!("Failed to bind to address {}: {}", socket_addr, e))?;
-
 							tracing::debug!("RTSP server listening on {}", socket_addr);
 
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {}", e))?;
+								let (connection, address) = match listener.accept().await {
+									Ok(accepted) => accepted,
+									Err(e) => {
+										tracing::warn!("Failed to accept RTSP connection: {e}");
+										tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+										continue;
+									},
+								};
 								tracing::trace!("Accepted connection from {}", address);
+
+								let Ok(permit) = permits.clone().try_acquire_owned() else {
+									tracing::warn!(
+										"Dropping RTSP connection from {address}: too many concurrent connections."
+									);
+									continue;
+								};
 
 								tokio::spawn({
 									let server = server.clone();
+									let shutdown = shutdown_inner.clone();
 									async move {
-										let _ = server.handle_connection(connection, address).await;
+										let _permit = permit;
+										let _ = shutdown
+											.wrap_cancel(server.handle_connection(connection, address))
+											.await;
 									}
 								});
 							}
@@ -110,7 +136,7 @@ impl RtspServer {
 			}
 		});
 
-		server
+		Ok(server)
 	}
 
 	fn capabilities(&self) -> u8 {
@@ -284,15 +310,23 @@ impl RtspServer {
 
 		tracing::trace!("Received SDP session from ANNOUNCE request: {sdp_session:#?}");
 
-		let width = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportWd") {
-			Ok(width) => width,
+		let width: u32 = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportWd") {
+			Ok(width) if (1..=MAX_VIDEO_DIMENSION).contains(&width) => width,
+			Ok(width) => {
+				tracing::warn!("Invalid x-nv-video[0].clientViewportWd in SDP session: {width}");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
 			Err(()) => {
 				tracing::warn!("Failed to parse x-nv-video[0].clientViewportWd in SDP session.");
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		let height = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportHt") {
-			Ok(height) => height,
+		let height: u32 = match get_sdp_attribute(&sdp_session, "x-nv-video[0].clientViewportHt") {
+			Ok(height) if (1..=MAX_VIDEO_DIMENSION).contains(&height) => height,
+			Ok(height) => {
+				tracing::warn!("Invalid x-nv-video[0].clientViewportHt in SDP session: {height}");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
 			Err(()) => {
 				tracing::warn!("Failed to parse x-nv-video[0].clientViewportHt in SDP session.");
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
@@ -305,21 +339,25 @@ impl RtspServer {
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		let packet_size = match get_sdp_attribute(&sdp_session, "x-nv-video[0].packetSize") {
-			Ok(packet_size) => packet_size,
+		let packet_size: usize = match get_sdp_attribute(&sdp_session, "x-nv-video[0].packetSize") {
+			Ok(packet_size) if (MIN_VIDEO_PACKET_SIZE..=MAX_VIDEO_PACKET_SIZE).contains(&packet_size) => packet_size,
+			Ok(packet_size) => {
+				tracing::warn!("Invalid x-nv-video[0].packetSize in SDP session: {packet_size}");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
 			Err(()) => {
 				tracing::warn!("Failed to parse x-nv-video[0].packetSize in SDP session.");
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		let mut bitrate = match get_sdp_attribute(&sdp_session, "x-ml-video.configuredBitrateKbps") {
+		let bitrate_kbps: usize = match get_sdp_attribute(&sdp_session, "x-ml-video.configuredBitrateKbps") {
 			Ok(bitrate) => bitrate,
 			Err(()) => {
 				tracing::warn!("Failed to parse x-ml-video.configuredBitrateKbps in SDP session.");
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
 			},
 		};
-		bitrate *= 1000; // Convert from kbps to bps.
+		let bitrate = bitrate_kbps.saturating_mul(1000).min(u32::MAX as usize);
 		let minimum_fec_packets = match get_sdp_attribute(&sdp_session, "x-nv-vqos[0].fec.minRequiredFecPackets") {
 			Ok(minimum_fec_packets) => minimum_fec_packets,
 			Err(()) => {
@@ -497,17 +535,33 @@ impl RtspServer {
 			},
 		}
 
+		if !crate::peer_ip_matches(address, self.session_manager.client_peer()) {
+			tracing::warn!("Rejected RTSP connection from unexpected peer {}", address);
+			return Ok(());
+		}
+
 		let mut message_buffer = String::new();
 
 		let message = loop {
 			let mut buffer = [0u8; 2048];
-			let bytes_read = connection
-				.read(&mut buffer)
-				.await
-				.map_err(|e| tracing::warn!("Failed to read from connection '{}': {}", address, e))?;
+			let bytes_read = match tokio::time::timeout(RTSP_IO_TIMEOUT, connection.read(&mut buffer)).await {
+				Ok(Ok(bytes_read)) => bytes_read,
+				Ok(Err(e)) => {
+					tracing::warn!("Failed to read from connection '{}': {}", address, e);
+					return Err(());
+				},
+				Err(_) => {
+					tracing::warn!("Timed out reading RTSP request from '{}'", address);
+					return Err(());
+				},
+			};
 			if bytes_read == 0 {
 				tracing::warn!("Received empty RTSP request.");
 				return Ok(());
+			}
+			if message_buffer.len() + bytes_read > MAX_RTSP_MESSAGE_BYTES {
+				tracing::warn!("Rejected oversized RTSP request from '{}'", address);
+				return Err(());
 			}
 			message_buffer.push_str(
 				std::str::from_utf8(&buffer[..bytes_read])
@@ -573,19 +627,28 @@ impl RtspServer {
 			.write(&mut buffer)
 			.map_err(|e| tracing::warn!("Failed to serialize RTSP response: {}", e))?;
 
-		connection
-			.write_all(&buffer)
+		tokio::time::timeout(RTSP_IO_TIMEOUT, connection.write_all(&buffer))
 			.await
+			.map_err(|_| tracing::warn!("Timed out sending RTSP response to '{address}'"))?
 			.map_err(|e| tracing::warn!("Failed to send RTSP response: {}", e))?;
 
 		// For some reason, Moonlight expects a connection per request, so we close the connection here.
-		connection
-			.shutdown()
-			.await
-			.map_err(|e| tracing::warn!("Failed to shutdown the connection: {e}"))?;
+		let _ = tokio::time::timeout(RTSP_IO_TIMEOUT, connection.shutdown()).await;
 
 		Ok(())
 	}
+}
+
+fn bind_rtsp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+	let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
+	if address.is_ipv6() {
+		socket.set_only_v6(false)?;
+	}
+	socket.set_reuse_address(true)?;
+	socket.bind(&address.into())?;
+	socket.listen(128)?;
+	socket.set_nonblocking(true)?;
+	TcpListener::from_std(socket.into())
 }
 
 fn rtsp_response(

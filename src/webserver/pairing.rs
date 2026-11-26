@@ -154,6 +154,7 @@ async fn get_server_cert(
 			id: unique_id.clone(),
 			pem: client_pem,
 			salt,
+			created_at: std::time::Instant::now(),
 			pin_notify: Arc::new(Notify::new()),
 			key: None,
 			server_secret: None,
@@ -174,6 +175,26 @@ async fn get_server_cert(
 		notify
 	};
 
+	struct PendingGuard<'a> {
+		client_manager: &'a ClientManager,
+		id: String,
+		pin_notify: Arc<Notify>,
+		active: bool,
+	}
+	impl Drop for PendingGuard<'_> {
+		fn drop(&mut self) {
+			if self.active {
+				self.client_manager.cancel_pairing(&self.id, &self.pin_notify);
+			}
+		}
+	}
+	let mut guard = PendingGuard {
+		client_manager,
+		id: unique_id.clone(),
+		pin_notify: pin_notifier.clone(),
+		active: true,
+	};
+
 	// Headless host: no desktop notification and no PIN web page. The pending
 	// request is logged, and `composerctl moonlight pair` submits the PIN over
 	// D-Bus.
@@ -181,8 +202,6 @@ async fn get_server_cert(
 
 	// Development only: a fixed PIN from the environment pairs any client
 	// without an operator, which is how the VM client is driven unattended.
-	// `register_pin` ends in `notify_waiters`, which wakes only tasks already
-	// waiting, so it must run after the select below has started.
 	if let Some(pin) = std::env::var("COMPOSER_MOONLIGHT_PIN")
 		.ok()
 		.filter(|_| cfg!(debug_assertions))
@@ -197,7 +216,13 @@ async fn get_server_cert(
 	}
 
 	tokio::select! {
-		_ = pin_notifier.notified() => {},
+		_ = pin_notifier.notified() => {
+			guard.active = false;
+		},
+		_ = tokio::time::sleep(crate::clients::PENDING_CLIENT_TTL) => {
+			tracing::info!("Pairing request from {unique_id} timed out waiting for PIN.");
+			return bad_request("Pairing request timed out.".to_string());
+		},
 		_ = shutdown.wait_shutdown_triggered() => {
 			tracing::info!("Shutdown triggered, aborting pairing.");
 			return bad_request("Server is shutting down.".to_string());

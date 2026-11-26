@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
@@ -168,6 +169,13 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::LossStats => Ok(Self::LossStats),
 			ControlMessageType::FrameStats => Ok(Self::FrameStats),
 			ControlMessageType::InputData => {
+				if buffer.len() < 8 {
+					tracing::warn!(
+						"Expected input event message to have at least 8 bytes, got {}",
+						buffer.len()
+					);
+					return Err(());
+				}
 				// Length of the input event, excluding the length itself.
 				let length = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
 				if length as usize != buffer.len() - 8 {
@@ -307,6 +315,7 @@ pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
+	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 }
 
 impl ControlStream {
@@ -314,6 +323,7 @@ impl ControlStream {
 		config: ControlStreamConfig,
 		address: String,
 		input_tx: calloop::channel::Sender<CompositorInputEvent>,
+		expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		let input_handler = InputHandler::new(input_tx, stop_session_manager.clone())?;
@@ -327,7 +337,7 @@ impl ControlStream {
 
 		let host_config = HostConfig {
 			address: Some(socket_address),
-			peer_count: 128,
+			peer_count: 1,
 			channel_limit: 0x30,
 			..Default::default()
 		};
@@ -340,6 +350,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			expected_peer,
 		})
 	}
 
@@ -354,6 +365,7 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
+			expected_peer,
 		} = self;
 
 		tokio::spawn(async move {
@@ -363,6 +375,7 @@ impl ControlStream {
 				video_handle,
 				context,
 				input_handler,
+				expected_peer,
 				stop_session_manager,
 				hdr_metadata_rx,
 			)
@@ -469,13 +482,93 @@ fn send_hdr_state(
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 }
 
+/// Sliding 128-packet replay window over `u32` sequence numbers. Moonlight
+/// shares one sequence counter across multiple ENet channels, which ENet only
+/// orders per channel, so retransmissions on one channel can legitimately
+/// arrive after newer packets on another channel.
+#[derive(Default)]
+struct ReplayWindow {
+	highest: Option<u32>,
+	bitmap: u128,
+}
+
+impl ReplayWindow {
+	fn accepts(&self, seq: u32) -> bool {
+		let Some(highest) = self.highest else {
+			return true;
+		};
+		let ahead = seq.wrapping_sub(highest);
+		if ahead > 0 && ahead < (1u32 << 31) {
+			return true;
+		}
+		let behind = highest.wrapping_sub(seq);
+		behind < 128 && (self.bitmap & (1u128 << behind)) == 0
+	}
+
+	fn record(&mut self, seq: u32) {
+		let Some(highest) = self.highest else {
+			self.highest = Some(seq);
+			self.bitmap = 1;
+			return;
+		};
+		let ahead = seq.wrapping_sub(highest);
+		if ahead > 0 && ahead < (1u32 << 31) {
+			self.bitmap = if ahead >= 128 { 1 } else { (self.bitmap << ahead) | 1 };
+			self.highest = Some(seq);
+		} else {
+			let behind = highest.wrapping_sub(seq);
+			if behind < 128 {
+				self.bitmap |= 1u128 << behind;
+			}
+		}
+	}
+}
+
+fn decrypt_client_control_packet(
+	packet_data: &[u8],
+	key: &[u8],
+	replay_window: &mut ReplayWindow,
+) -> Result<Vec<u8>, ()> {
+	let control_message = ControlMessage::from_bytes(packet_data)?;
+	let ControlMessage::Encrypted(message) = control_message else {
+		tracing::warn!("Rejected unencrypted control message");
+		return Err(());
+	};
+
+	if !replay_window.accepts(message.sequence_number) {
+		tracing::warn!(
+			seq = message.sequence_number,
+			highest = ?replay_window.highest,
+			"Rejected replayed or stale control message"
+		);
+		return Err(());
+	}
+
+	let mut initialization_vector = [0u8; 12];
+	initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
+	initialization_vector[10] = b'C';
+	initialization_vector[11] = b'C';
+
+	let decrypted = decrypt(&message.payload, key, &initialization_vector, &message.tag)
+		.map_err(|e| tracing::warn!("Failed to decrypt control message: {:?}", e))?;
+
+	if matches!(ControlMessage::from_bytes(&decrypted), Ok(ControlMessage::Encrypted(_))) {
+		tracing::warn!("Rejected nested encrypted control message");
+		return Err(());
+	}
+
+	replay_window.record(message.sequence_number);
+	Ok(decrypted)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
-	context: ControlStreamContext,
+	mut context: ControlStreamContext,
 	input_handler: InputHandler,
+	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut hdr_metadata_rx: watch::Receiver<HdrModeState>,
 ) {
@@ -490,6 +583,8 @@ async fn run_control_loop(
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
+	// Sliding replay window of client sequence numbers accepted under the current key.
+	let mut replay_window = ReplayWindow::default();
 	let mut send_hdr_mode = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
@@ -521,6 +616,19 @@ async fn run_control_loop(
 			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
 		{
 			Ok(Some(Event::Connect { peer_id, .. })) => {
+				if connected_peer.is_some() {
+					tracing::warn!("Rejected additional control stream peer {peer_id:?}");
+					host.disconnect_now(peer_id, 0);
+					continue;
+				}
+				let expected = *expected_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+				if let Some(peer_addr) = host.peer(peer_id).map(|peer| peer.address())
+					&& !crate::peer_ip_matches(peer_addr, expected)
+				{
+					tracing::warn!("Rejected control stream connection from unexpected peer {peer_addr}");
+					host.disconnect_now(peer_id, 0);
+					continue;
+				}
 				connected_peer = Some(peer_id);
 				// `tokio-enet` sends a reliable packet again after no less
 				// than this, where ENet proper goes by the round trip, and
@@ -542,48 +650,33 @@ async fn run_control_loop(
 					break;
 				}
 			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
-				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
-					Ok(control_message) => control_message,
-					Err(()) => break,
-				};
-				tracing::trace!("Received control message: {control_message:?}");
-
-				// First check for encrypted control messages and decrypt them.
-				let decrypted;
-				if let ControlMessage::Encrypted(message) = control_message {
-					let mut initialization_vector = [0u8; 12];
-					initialization_vector[0..4].copy_from_slice(&message.sequence_number.to_le_bytes());
-					initialization_vector[10] = b'C';
-					initialization_vector[11] = b'C';
-
-					let keys = &*context.keys_rx.borrow();
-					let decrypted_result = decrypt(
-						&message.payload,
-						&keys.remote_input_key,
-						&initialization_vector,
-						&message.tag,
-					);
-
-					decrypted = match decrypted_result {
-						Ok(decrypted) => decrypted,
-						Err(e) => {
-							tracing::warn!("Failed to decrypt control message: {:?}", e);
-							continue;
-						},
-					};
-
-					control_message = match ControlMessage::from_bytes(&decrypted) {
-						Ok(decrypted_message) => decrypted_message,
-						Err(()) => continue,
-					};
-
-					tracing::trace!("Decrypted control message: {control_message:?}");
+			Ok(Some(Event::Receive {
+				peer_id, ref packet, ..
+			})) => {
+				if connected_peer != Some(peer_id) {
+					continue;
 				}
+				let decrypted = {
+					if context.keys_rx.has_changed().unwrap_or(false) {
+						replay_window = ReplayWindow::default();
+					}
+					let keys = context.keys_rx.borrow_and_update();
+					match decrypt_client_control_packet(packet.data(), &keys.remote_input_key, &mut replay_window) {
+						Ok(decrypted) => decrypted,
+						Err(()) => continue,
+					}
+				};
+
+				let control_message = match ControlMessage::from_bytes(&decrypted) {
+					Ok(decrypted_message) => decrypted_message,
+					Err(()) => continue,
+				};
+				tracing::trace!("Decrypted control message: {control_message:?}");
 
 				match control_message {
 					ControlMessage::Encrypted(_) => {
-						unreachable!("Encrypted control messages should be decrypted already.")
+						tracing::warn!("Rejected nested encrypted control message");
+						continue;
 					},
 					ControlMessage::RequestIdrFrame => {
 						video_handle.request_idr_frame();
@@ -675,4 +768,92 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn encrypt_client_packet(key: &[u8], seq: u32, payload: &[u8]) -> Vec<u8> {
+		let mut iv = [0u8; 12];
+		iv[0..4].copy_from_slice(&seq.to_le_bytes());
+		iv[10] = b'C';
+		iv[11] = b'C';
+		let mut tag = [0u8; 16];
+		let ciphertext = encrypt(payload, key, &iv, &mut tag).expect("encrypt");
+		let msg = EncryptedControlMessage {
+			length: (4 + ENCRYPTION_TAG_LENGTH + ciphertext.len()) as u16,
+			sequence_number: seq,
+			tag,
+			payload: ciphertext,
+		};
+		msg.as_bytes()
+	}
+
+	#[test]
+	fn short_input_data_packet_is_rejected_without_panicking() {
+		for body_len in 0u16..4 {
+			let mut packet = Vec::new();
+			packet.extend((ControlMessageType::InputData as u16).to_le_bytes());
+			packet.extend(body_len.to_le_bytes());
+			packet.extend(std::iter::repeat_n(0u8, body_len as usize));
+			assert!(ControlMessage::from_bytes(&packet).is_err());
+		}
+	}
+
+	#[test]
+	fn plaintext_and_nested_encrypted_control_packets_are_rejected() {
+		let key = [0x42u8; 16];
+		let mut window = ReplayWindow::default();
+		let mut ping = Vec::new();
+		ping.extend((ControlMessageType::Ping as u16).to_le_bytes());
+		ping.extend(0u16.to_le_bytes());
+
+		// Plaintext control packet must be rejected.
+		assert!(decrypt_client_control_packet(&ping, &key, &mut window).is_err());
+
+		// Valid encrypted Ping must succeed.
+		let encrypted_ping = encrypt_client_packet(&key, 5, &ping);
+		let decrypted =
+			decrypt_client_control_packet(&encrypted_ping, &key, &mut window).expect("valid encrypted ping");
+		assert!(matches!(
+			ControlMessage::from_bytes(&decrypted),
+			Ok(ControlMessage::Ping)
+		));
+		assert_eq!(window.highest, Some(5));
+
+		// Replaying the same sequence number must be rejected.
+		assert!(decrypt_client_control_packet(&encrypted_ping, &key, &mut window).is_err());
+
+		// Unseen earlier sequence number within the window (cross-channel ENet
+		// reordering) must be accepted once, then rejected on replay.
+		let earlier_ping = encrypt_client_packet(&key, 3, &ping);
+		assert!(decrypt_client_control_packet(&earlier_ping, &key, &mut window).is_ok());
+		assert!(decrypt_client_control_packet(&earlier_ping, &key, &mut window).is_err());
+		assert_eq!(window.highest, Some(5));
+
+		// A forged high sequence number must not advance the replay window.
+		let mut forged = encrypt_client_packet(&key, 500, &ping);
+		let last_byte = forged.last_mut().expect("ciphertext byte");
+		*last_byte ^= 0xff;
+		assert!(decrypt_client_control_packet(&forged, &key, &mut window).is_err());
+		assert_eq!(window.highest, Some(5));
+
+		// Nested encrypted packet must be rejected without advancing the window.
+		let nested = encrypt_client_packet(&key, 6, &encrypted_ping);
+		assert!(decrypt_client_control_packet(&nested, &key, &mut window).is_err());
+		assert_eq!(window.highest, Some(5));
+
+		// Advancing more than 128 packets makes old unseen sequence numbers stale.
+		let far_ahead = encrypt_client_packet(&key, 200, &ping);
+		assert!(decrypt_client_control_packet(&far_ahead, &key, &mut window).is_ok());
+		let stale = encrypt_client_packet(&key, 10, &ping);
+		assert!(decrypt_client_control_packet(&stale, &key, &mut window).is_err());
+
+		// u32 wraparound across u32::MAX -> 0 must keep accepting new packets.
+		let mut wrap = ReplayWindow::default();
+		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, u32::MAX, &ping), &key, &mut wrap).is_ok());
+		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, 0, &ping), &key, &mut wrap).is_ok());
+		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, u32::MAX, &ping), &key, &mut wrap).is_err());
+	}
 }

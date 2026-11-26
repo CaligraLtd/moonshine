@@ -3,6 +3,8 @@ use std::{
 	convert::Infallible,
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
+	sync::Arc,
+	time::Duration,
 };
 
 use async_shutdown::ShutdownManager;
@@ -13,21 +15,24 @@ use hyper::{
 	header::{self, HeaderValue},
 	service::service_fn,
 };
-use hyper_util::rt::tokio::TokioIo;
+use hyper_util::rt::{TokioTimer, tokio::TokioIo};
 use network_interface::NetworkInterfaceConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::{
 	ShutdownReason,
 	clients::ClientManager,
 	session::{
-		APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, application::ApplicationConfig,
-		manager::SessionManager,
+		APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys,
+		application::ApplicationConfig,
+		manager::{LaunchSessionError, ResumeSessionError, SessionManager},
 	},
 	tls::TlsAcceptor,
+	unmap_v4_mapped,
 };
 
 use self::pairing::handle_pair_request;
@@ -78,6 +83,10 @@ const SCM_HEVC_MAIN: u32 = 0x100;
 
 const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
 const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
+const MAX_CONCURRENT_HTTP_CONNECTIONS: usize = 64;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Clone)]
 pub struct Webserver {
@@ -145,6 +154,35 @@ impl Webserver {
 				)
 			})?;
 
+		let http_listener = bind_listener(http_address)
+			.map_err(|e| tracing::error!("Failed to bind to address {http_address}: {e}"))?;
+
+		// Run HTTPS webserver.
+		let https_address = (address.as_str(), server.webserver_config.port_https)
+			.to_socket_addrs()
+			.map_err(|e| {
+				tracing::error!(
+					"Failed to resolve address '{}' port {}: {e}",
+					address,
+					server.webserver_config.port_https
+				)
+			})?
+			.next()
+			.ok_or_else(|| {
+				tracing::error!(
+					"Failed to resolve address '{}' port {}",
+					address,
+					server.webserver_config.port_https
+				)
+			})?;
+		let https_listener = bind_listener(https_address)
+			.map_err(|e| tracing::error!("Failed to bind to address '{:?}': {e}", https_address))?;
+		let acceptor = Arc::new(TlsAcceptor::from_config(
+			server.webserver_config.certificate.clone(),
+			server.webserver_config.private_key.clone(),
+		)?);
+
+		let http_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
 		tokio::spawn({
 			let server = server.clone();
 			let shutdown = shutdown.clone();
@@ -154,16 +192,24 @@ impl Webserver {
 				let _ = shutdown
 					.wrap_cancel(
 						shutdown.wrap_trigger_shutdown(ShutdownReason::HttpShutdown, async move {
-							let listener = bind_listener(http_address)
-								.map_err(|e| tracing::error!("Failed to bind to address {http_address}: {e}"))?;
-
 							tracing::debug!("HTTP server listening for connections on {http_address}");
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
+								let (connection, address) = match http_listener.accept().await {
+									Ok(accepted) => accepted,
+									Err(e) => {
+										tracing::warn!("Failed to accept HTTP connection: {e}");
+										tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+										continue;
+									},
+								};
 								tracing::trace!("Accepted connection from {address}.");
+
+								let Ok(permit) = http_permits.clone().try_acquire_owned() else {
+									tracing::warn!(
+										"Dropping HTTP connection from {address}: too many concurrent connections."
+									);
+									continue;
+								};
 
 								let address = connection.local_addr().ok().map(unmap_v4_mapped);
 								let mac_address = if let Some(address) = address {
@@ -178,9 +224,13 @@ impl Webserver {
 									let server = server.clone();
 									let shutdown = server.shutdown.clone();
 									async move {
+										let _permit = permit;
 										let _ = shutdown
 											.wrap_cancel(async move {
 												let _ = hyper::server::conn::http1::Builder::new()
+													.timer(TokioTimer::new())
+													.header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+													.keep_alive(false)
 													.serve_connection(
 														io,
 														service_fn(|request| {
@@ -212,82 +262,82 @@ impl Webserver {
 			}
 		});
 
-		// Run HTTPS webserver.
-		let https_address = (address.as_str(), server.webserver_config.port_https)
-			.to_socket_addrs()
-			.map_err(|e| {
-				tracing::error!(
-					"Failed to resolve address '{}' port {}: {e}",
-					address,
-					server.webserver_config.port_https
-				)
-			})?
-			.next()
-			.ok_or_else(|| {
-				tracing::error!(
-					"Failed to resolve address '{}' port {}",
-					address,
-					server.webserver_config.port_https
-				)
-			})?;
-
+		let https_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HTTP_CONNECTIONS));
 		tokio::spawn({
 			let server = server.clone();
 			async move {
 				let _ = shutdown
 					.wrap_cancel(
 						shutdown.wrap_trigger_shutdown(ShutdownReason::HttpsShutdown, async move {
-							let listener = bind_listener(https_address)
-								.map_err(|e| tracing::error!("Failed to bind to address '{:?}': {e}", https_address))?;
-							let acceptor = TlsAcceptor::from_config(
-								server.webserver_config.certificate.clone(),
-								server.webserver_config.private_key.clone(),
-							)?;
-
 							tracing::debug!("HTTPS server listening for connections on {https_address}");
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
+								let (connection, address) = match https_listener.accept().await {
+									Ok(accepted) => accepted,
+									Err(e) => {
+										tracing::warn!("Failed to accept HTTPS connection: {e}");
+										tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+										continue;
+									},
+								};
 								tracing::trace!("Accepted TLS connection from {address}.");
 
+								let Ok(permit) = https_permits.clone().try_acquire_owned() else {
+									tracing::warn!(
+										"Dropping HTTPS connection from {address}: too many concurrent connections."
+									);
+									continue;
+								};
+
 								let peer_address = Some(unmap_v4_mapped(address));
-								let address = connection.local_addr().ok().map(unmap_v4_mapped);
-								let mac_address = if let Some(address) = address {
+								let local_address = connection.local_addr().ok().map(unmap_v4_mapped);
+								let mac_address = if let Some(address) = local_address {
 									get_mac_address(address.ip()).unwrap_or(None)
 								} else {
 									None
 								};
 
-								let connection = match acceptor.accept(connection).await {
-									Ok(connection) => connection,
-									Err(()) => continue,
-								};
-
-								// Extract peer certificate fingerprint from TLS connection for mTLS verification.
-								let peer_cert_fingerprint = connection
-									.get_ref()
-									.1
-									.peer_certificates()
-									.and_then(|certs| certs.first())
-									.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
-
-								let io = TokioIo::new(connection);
-
 								tokio::spawn({
 									let server = server.clone();
 									let shutdown = server.shutdown.clone();
+									let acceptor = acceptor.clone();
 									async move {
+										let _permit = permit;
 										let _ = shutdown
 											.wrap_cancel(async move {
+												let connection = match tokio::time::timeout(
+													TLS_HANDSHAKE_TIMEOUT,
+													acceptor.accept(connection),
+												)
+												.await
+												{
+													Ok(Ok(connection)) => connection,
+													Ok(Err(())) => return,
+													Err(_) => {
+														tracing::warn!("TLS handshake timed out from {address}.");
+														return;
+													},
+												};
+
+												// Extract peer certificate fingerprint from TLS connection for mTLS verification.
+												let peer_cert_fingerprint = connection
+													.get_ref()
+													.1
+													.peer_certificates()
+													.and_then(|certs| certs.first())
+													.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
+
+												let io = TokioIo::new(connection);
+
 												let _ = hyper::server::conn::http1::Builder::new()
+													.timer(TokioTimer::new())
+													.header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+													.keep_alive(false)
 													.serve_connection(
 														io,
 														service_fn(|request| {
 															server.serve(
 																request,
-																address,
+																local_address,
 																mac_address.clone(),
 																true,
 																peer_cert_fingerprint.clone(),
@@ -331,7 +381,10 @@ impl Webserver {
 
 		let response = if https {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => {
+					self.server_info(local_address, mac_address, https, peer_cert_fingerprint.as_deref())
+						.await
+				},
 				(&Method::GET, "/applist") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -359,15 +412,13 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
-					self.session_manager.note_client_peer(peer_address);
-					self.launch(params, local_address).await
+					self.launch(params, local_address, peer_address).await
 				},
 				(&Method::GET, "/resume") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
-					self.session_manager.note_client_peer(peer_address);
-					self.resume(params, local_address).await
+					self.resume(params, local_address, peer_address).await
 				},
 				(&Method::GET, "/cancel") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
@@ -382,7 +433,7 @@ impl Webserver {
 			}
 		} else {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => self.server_info(local_address, mac_address, https, None).await,
 				(&Method::GET, "/pair") => {
 					if !self.webserver_config.enable_pairing {
 						tracing::warn!("Pairing is disabled in configuration.");
@@ -434,10 +485,10 @@ impl Webserver {
 
 	async fn server_info(
 		&self,
-		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		mac_address: Option<String>,
 		https: bool,
+		peer_cert_fingerprint: Option<&str>,
 	) -> Response<Full<Bytes>> {
 		let session_context = match self.session_manager.get_session_context().await {
 			Ok(session_context) => session_context,
@@ -448,11 +499,11 @@ impl Webserver {
 			},
 		};
 
-		// Seems we should only say we paired when using HTTPS.
+		// Only report paired on HTTPS when the client's mTLS certificate is paired.
 		let paired = if https {
-			match params.get("uniqueid") {
-				Some(unique_id) if self.client_manager.is_paired(unique_id.clone()).unwrap_or(false) => "1",
-				Some(_) | None => "0",
+			match peer_cert_fingerprint {
+				Some(fingerprint) if self.client_manager.is_cert_paired(fingerprint).unwrap_or(false) => "1",
+				_ => "0",
 			}
 		} else {
 			"0"
@@ -517,6 +568,7 @@ impl Webserver {
 		&self,
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
+		peer_address: Option<SocketAddr>,
 	) -> Response<Full<Bytes>> {
 		if let Some(message) = self.session_manager.launch_refusal() {
 			tracing::info!(target: "composer::moonlight", "moonlight: refused a launch request: {message}");
@@ -587,7 +639,15 @@ impl Webserver {
 			},
 		};
 		let remote_input_key = match hex::decode(remote_input_key) {
-			Ok(remote_input_key) => remote_input_key,
+			Ok(remote_input_key) if remote_input_key.len() == 16 => remote_input_key,
+			Ok(remote_input_key) => {
+				let message = format!(
+					"Expected 16-byte remote input key, got {} bytes.",
+					remote_input_key.len()
+				);
+				tracing::warn!("{message}");
+				return xml_error(400, &message);
+			},
 			Err(e) => {
 				let message = format!("Failed to decode remote input key: {e}");
 				tracing::warn!("{message}");
@@ -629,48 +689,35 @@ impl Webserver {
 		let application = match self.applications.iter().find(|&a| a.id() == application_id) {
 			Some(application) => application,
 			None => {
-				let message = format!("Couldn't find application with ID {}.", application_id - 1);
+				let message = format!("Couldn't find application with ID {}.", application_id);
 				tracing::warn!("{message}");
 				return xml_error(400, &message);
 			},
 		};
 
-		let initialize_result = self
+		match self
 			.session_manager
-			.initialize_session(SessionContext {
-				application: application.clone(),
-				application_id,
-				resolution: (width, height),
-				refresh_rate,
-				keys: SessionKeys::new(remote_input_key, remote_input_key_id),
-				audio_channels,
-				audio_channel_mask,
-				hdr,
-			})
-			.await;
-
-		if initialize_result.is_err() {
-			return xml_error(400, "Failed to start session");
-		}
-
-		match tokio::time::timeout(
-			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
-			self.session_manager.launch_session(),
-		)
-		.await
+			.launch_new_session(
+				SessionContext {
+					application: application.clone(),
+					application_id,
+					resolution: (width, height),
+					refresh_rate,
+					keys: SessionKeys::new(remote_input_key, remote_input_key_id),
+					audio_channels,
+					audio_channel_mask,
+					hdr,
+				},
+				peer_address,
+				std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
+			)
+			.await
 		{
-			Ok(Ok(())) => {},
-			Ok(Err(())) => {
-				let _ = self.session_manager.stop_session().await;
-				return xml_error(
-					503,
-					"Application failed to start (check Moonshine logs for more information).",
-				);
+			Ok(()) => {},
+			Err(LaunchSessionError::Initialize) => {
+				return xml_error(400, "Failed to start session");
 			},
-			Err(_) => {
-				tracing::error!("Timed out waiting for application launch result.");
-				// Clean up the partially-initialized session to allow retries.
-				let _ = self.session_manager.stop_session().await;
+			Err(LaunchSessionError::Launch) => {
 				return xml_error(
 					503,
 					"Application failed to start (check Moonshine logs for more information).",
@@ -701,6 +748,7 @@ impl Webserver {
 		&self,
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
+		peer_address: Option<SocketAddr>,
 	) -> Response<Full<Bytes>> {
 		if let Some(message) = self.session_manager.launch_refusal() {
 			tracing::info!(target: "composer::moonlight", "moonlight: refused a resume request: {message}");
@@ -715,7 +763,15 @@ impl Webserver {
 			},
 		};
 		let remote_input_key = match hex::decode(remote_input_key) {
-			Ok(remote_input_key) => remote_input_key,
+			Ok(remote_input_key) if remote_input_key.len() == 16 => remote_input_key,
+			Ok(remote_input_key) => {
+				let message = format!(
+					"Expected 16-byte remote input key, got {} bytes.",
+					remote_input_key.len()
+				);
+				tracing::warn!("{message}");
+				return xml_error(400, &message);
+			},
 			Err(e) => {
 				let message = format!("Failed to decode remote input key: {e}");
 				tracing::warn!("{message}");
@@ -741,31 +797,24 @@ impl Webserver {
 			},
 		};
 
-		let preempted = self
+		match self
 			.session_manager
-			.preempt_session(SessionKeyData {
-				remote_input_key: remote_input_key.clone(),
-				remote_input_key_id,
-			})
-			.await;
-		match preempted {
-			Ok(true) => {},
-			Ok(false) => {
-				if self
-					.session_manager
-					.update_keys(SessionKeyData {
-						remote_input_key,
-						remote_input_key_id,
-					})
-					.await
-					.is_err()
-				{
-					let message = "Failed to update session keys".to_string();
-					tracing::warn!("{message}");
-					return xml_error(400, &message);
-				}
+			.resume_session(
+				SessionKeyData {
+					remote_input_key,
+					remote_input_key_id,
+				},
+				peer_address,
+			)
+			.await
+		{
+			Ok(()) => {},
+			Err(ResumeSessionError::UpdateKeys) => {
+				let message = "Failed to update session keys".to_string();
+				tracing::warn!("{message}");
+				return xml_error(400, &message);
 			},
-			Err(()) => {
+			Err(ResumeSessionError::Preempt) => {
 				let message = "Failed to take over the session".to_string();
 				tracing::warn!("{message}");
 				return xml_error(503, &message);
@@ -845,19 +894,6 @@ fn bind_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
 	socket.listen(1024)?;
 	socket.set_nonblocking(true)?;
 	TcpListener::from_std(socket.into())
-}
-
-/// Collapse an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) back to plain IPv4.
-/// Connections arriving over IPv4 on a dual-stack socket report such an address;
-/// normalizing keeps MAC lookups and session URLs using the real IPv4 address.
-fn unmap_v4_mapped(addr: SocketAddr) -> SocketAddr {
-	match addr.ip() {
-		IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-			Some(v4) => SocketAddr::new(IpAddr::V4(v4), addr.port()),
-			None => addr,
-		},
-		IpAddr::V4(_) => addr,
-	}
 }
 
 /// Format an IP address for use as the host part of an RTSP URL. IPv6 addresses

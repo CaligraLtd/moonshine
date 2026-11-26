@@ -90,14 +90,14 @@ struct SessionManagerInner {
 	/// Watchdog task for monitoring unexpected session shutdowns.
 	stop_watcher: Option<tokio::task::JoinHandle<()>>,
 
-	/// Notify to trigger the video pipeline start (used by bench / external callers).
-	video_start_notify: Option<Arc<tokio::sync::Notify>>,
-
-	/// Notify to trigger the audio pipeline start (used by bench / external callers).
-	audio_start_notify: Option<Arc<tokio::sync::Notify>>,
+	/// Trigger for the video pipeline start (used by bench / external callers).
+	video_start_tx: Option<watch::Sender<bool>>,
 
 	/// Shutdown manager for the entire application.
 	shutdown: ShutdownManager<ShutdownReason>,
+
+	/// Where the active session's launch or resume request came from.
+	client_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 
 	/// Trigger token for the session manager's own shutdown trigger.
 	///
@@ -123,9 +123,9 @@ impl SessionManagerInner {
 		self.session = None;
 		self.keys_tx = None;
 		self.video_stream_context = None;
-		self.video_start_notify = None;
-		self.audio_start_notify = None;
+		self.video_start_tx = None;
 		self.stop = ShutdownManager::new();
+		*self.client_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 	}
 }
 
@@ -137,10 +137,6 @@ impl Drop for SessionManagerInner {
 		if self.session.is_some() {
 			tracing::debug!("Stopping active session before shutdown.");
 			let _ = self.stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
-			// Wait until shutdown completed.
-			if let Ok(handle) = tokio::runtime::Handle::try_current() {
-				handle.block_on(self.stop.wait_shutdown_complete());
-			}
 		}
 	}
 }
@@ -148,6 +144,10 @@ impl Drop for SessionManagerInner {
 #[derive(Clone)]
 pub struct SessionManager {
 	inner: Arc<Mutex<SessionManagerInner>>,
+	/// Serializes multi-step session transitions (`launch`, `stop`, `preempt`,
+	/// `update_keys`) so concurrent `/launch`, `/resume`, or `/cancel` calls
+	/// cannot interleave across awaits.
+	lifecycle: Arc<Mutex<()>>,
 	stats_tx: broadcast::Sender<FrameStats>,
 	/// Where the last launch or resume request came from.
 	client_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
@@ -173,6 +173,7 @@ impl SessionManager {
 		})?;
 
 		let launch_refusal = bridge.launch_refusal.clone();
+		let client_peer = Arc::default();
 		let inner = SessionManagerInner {
 			compositor_config,
 			video_config,
@@ -187,9 +188,9 @@ impl SessionManager {
 			video_stream_context: None,
 			stats_tx: tokio::sync::broadcast::channel(256).0,
 			stop_watcher: None,
-			video_start_notify: None,
-			audio_start_notify: None,
+			video_start_tx: None,
 			shutdown: shutdown.clone(),
+			client_peer: Arc::clone(&client_peer),
 			_trigger_token: trigger_token,
 			_delay_token: delay_token,
 		};
@@ -199,8 +200,9 @@ impl SessionManager {
 
 		Ok(Self {
 			inner,
+			lifecycle: Arc::new(Mutex::new(())),
 			stats_tx,
-			client_peer: Arc::default(),
+			client_peer,
 			launch_refusal,
 		})
 	}
@@ -239,17 +241,8 @@ impl SessionManager {
 	/// that have no Moonlight client. Must be called after `start_session()`.
 	pub async fn trigger_streams_start(&self) {
 		let inner = self.inner.lock().await;
-		if let Some(notify) = inner.video_start_notify.as_ref() {
-			// Call notify_one() twice instead of notify_waiters() because
-			// Notify only wakes tasks already .awaiting; notify_waiters()
-			// is a no-op if no task is waiting yet.  notify_one() stores
-			// a permit so the next notified().await completes immediately.
-			notify.notify_one();
-			notify.notify_one();
-		}
-		if let Some(notify) = inner.audio_start_notify.as_ref() {
-			notify.notify_one();
-			notify.notify_one();
+		if let Some(start_tx) = inner.video_start_tx.as_ref() {
+			let _ = start_tx.send(true);
 		}
 	}
 
@@ -294,7 +287,20 @@ impl SessionManager {
 	/// Initialize a new session with the provided context.
 	///
 	/// The session is not launched until `launch_session` is called.
-	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), ()> {
+	pub async fn initialize_session(
+		&self,
+		context: SessionContext,
+		peer: Option<std::net::SocketAddr>,
+	) -> Result<(), ()> {
+		let _lifecycle = self.lifecycle.lock().await;
+		self.initialize_session_locked(context, peer).await
+	}
+
+	async fn initialize_session_locked(
+		&self,
+		mut context: SessionContext,
+		peer: Option<std::net::SocketAddr>,
+	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
 
 		if guard.session.is_some() || guard.keys_tx.is_some() {
@@ -313,6 +319,10 @@ impl SessionManager {
 		let (tx, rx) = watch::channel(session_keys);
 		context.keys = SessionKeys::Rx(rx);
 
+		// Record the expected peer before publishing the session so RTSP/UDP
+		// handlers cannot observe the session with an unset peer.
+		self.note_client_peer(peer);
+
 		let compositor_config = guard.compositor_config.clone();
 		let video_config = guard.video_config.clone();
 		let control_config = guard.control_config.clone();
@@ -321,21 +331,29 @@ impl SessionManager {
 		let stats_tx = guard.stats_tx.clone();
 		let bridge = guard.bridge.clone();
 		let encoders = guard.encoders.clone();
-		let session = InitializedSession::new(
+		let session = match InitializedSession::new(
 			compositor_config,
 			video_config,
 			control_config,
 			address,
 			context,
+			self.client_peer.clone(),
 			stop,
 			stats_tx,
 			bridge,
 			encoders,
 		)
-		.await?;
+		.await
+		{
+			Ok(session) => session,
+			Err(()) => {
+				self.note_client_peer(None);
+				return Err(());
+			},
+		};
 		guard.session = Some(SessionState::Initialized(session));
 
-		spawn_session_watchdog(&self.inner, &mut guard);
+		spawn_session_watchdog(&self.inner, &self.lifecycle, &mut guard);
 		tracing::info!("Session initialized successfully, waiting to be launched.");
 
 		// Set the keys sender here so that it is not set if session initialization failed.
@@ -345,6 +363,11 @@ impl SessionManager {
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
 	pub async fn launch_session(&self) -> Result<(), ()> {
+		let _lifecycle = self.lifecycle.lock().await;
+		self.launch_session_locked().await
+	}
+
+	async fn launch_session_locked(&self) -> Result<(), ()> {
 		let session = {
 			let mut guard = self.inner.lock().await;
 			match guard.session.take() {
@@ -388,13 +411,21 @@ impl SessionManager {
 	/// Returns `Ok(())` only after all three streams (video, audio, control) are
 	/// successfully constructed. Returns `Err(())` if any stream fails to initialize.
 	pub async fn start_session(&self) -> Result<(), ()> {
+		let _lifecycle = self.lifecycle.lock().await;
 		let (launched, video_stream_context, stop) = {
 			let mut guard = self.inner.lock().await;
-			let video_stream_context = guard.video_stream_context.take();
-			match guard.session.take() {
-				Some(SessionState::Launched(launched)) => (launched, video_stream_context, guard.stop.clone()),
-				Some(SessionState::Initialized(session)) => {
-					guard.session = Some(SessionState::Initialized(session));
+			match guard.session.as_ref() {
+				Some(SessionState::Launched(_)) => {
+					let Some(video_stream_context) = guard.video_stream_context.take() else {
+						tracing::error!("StartSession rejected: VideoStreamContext not set");
+						return Err(());
+					};
+					let Some(SessionState::Launched(launched)) = guard.session.take() else {
+						unreachable!();
+					};
+					(launched, video_stream_context, guard.stop.clone())
+				},
+				Some(SessionState::Initialized(_)) => {
 					tracing::warn!("StartSession rejected: session not yet launched");
 					return Err(());
 				},
@@ -406,7 +437,6 @@ impl SessionManager {
 					// force an IDR; otherwise it sees the running counter as a huge frame
 					// gap and reports a poor connection.
 					active.reset_video_stream();
-					guard.session = Some(SessionState::Active(active));
 					tracing::info!(
 						"Resuming active session: resetting video frame counter and treating PLAY as no-op."
 					);
@@ -419,9 +449,6 @@ impl SessionManager {
 			}
 		};
 
-		let video_stream_context = video_stream_context.ok_or_else(|| {
-			tracing::error!("VideoStreamContext not set");
-		})?;
 		tracing::info!("Starting session streams.");
 		let mut guard = self.inner.lock().await;
 		let video_config = guard.video_config.clone();
@@ -430,9 +457,9 @@ impl SessionManager {
 			.start(video_config, stream_timeout, video_stream_context, stop)
 			.await
 		{
-			Ok((active, video_notify)) => {
+			Ok((active, video_start_tx)) => {
 				guard.session = Some(SessionState::Active(active));
-				guard.video_start_notify = Some(video_notify);
+				guard.video_start_tx = Some(video_start_tx);
 				Ok(())
 			},
 			Err(()) => {
@@ -445,6 +472,11 @@ impl SessionManager {
 
 	/// Stop the session and return to Uninitialized state.
 	pub async fn stop_session(&self) -> Result<(), ()> {
+		let _lifecycle = self.lifecycle.lock().await;
+		self.stop_session_locked().await
+	}
+
+	async fn stop_session_locked(&self) -> Result<(), ()> {
 		let (stop, shutdown) = {
 			let mut guard = self.inner.lock().await;
 			match guard.session {
@@ -467,12 +499,93 @@ impl SessionManager {
 		Ok(())
 	}
 
+	/// Initialize and launch a new session under a single lifecycle lock,
+	/// tearing down the partial session on error or timeout so concurrent
+	/// requests cannot interleave with cleanup.
+	pub(crate) async fn launch_new_session(
+		&self,
+		context: SessionContext,
+		peer: Option<std::net::SocketAddr>,
+		timeout: std::time::Duration,
+	) -> Result<(), LaunchSessionError> {
+		let _lifecycle = self.lifecycle.lock().await;
+		self.initialize_session_locked(context, peer)
+			.await
+			.map_err(|()| LaunchSessionError::Initialize)?;
+		match tokio::time::timeout(timeout, self.launch_session_locked()).await {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(())) => {
+				let _ = self.stop_session_locked().await;
+				Err(LaunchSessionError::Launch)
+			},
+			Err(_) => {
+				tracing::error!("Timed out waiting for application launch result.");
+				let _ = self.stop_session_locked().await;
+				Err(LaunchSessionError::Launch)
+			},
+		}
+	}
+
+	/// Resume a session under a single lifecycle lock: preempt an active
+	/// session for the new client or rotate keys on an active session if no
+	/// preemption applied.
+	pub(crate) async fn resume_session(
+		&self,
+		keys: SessionKeyData,
+		peer: Option<std::net::SocketAddr>,
+	) -> Result<(), ResumeSessionError> {
+		let _lifecycle = self.lifecycle.lock().await;
+		let context = {
+			let guard = self.inner.lock().await;
+			match guard.session.as_ref() {
+				Some(SessionState::Active(active)) => Some(active.context().clone()),
+				_ => None,
+			}
+		};
+		if let Some(context) = context {
+			tracing::info!("A client is taking over the active session; restarting it for the new client.");
+			self.stop_session_locked()
+				.await
+				.map_err(|()| ResumeSessionError::Preempt)?;
+			let context = SessionContext {
+				keys: SessionKeys::new(keys.remote_input_key, keys.remote_input_key_id),
+				..context
+			};
+			self.initialize_session_locked(context, peer)
+				.await
+				.map_err(|()| ResumeSessionError::Preempt)?;
+			self.launch_session_locked()
+				.await
+				.map_err(|()| ResumeSessionError::Preempt)?;
+			return Ok(());
+		}
+
+		let guard = self.inner.lock().await;
+		if guard.stop.is_shutdown_triggered() {
+			tracing::warn!("Session is shutting down; rejecting resume key update.");
+			return Err(ResumeSessionError::UpdateKeys);
+		}
+		if !matches!(guard.session.as_ref(), Some(SessionState::Active(_))) {
+			tracing::warn!("No active streaming session to update keys for.");
+			return Err(ResumeSessionError::UpdateKeys);
+		}
+		if let Some(keys_tx) = &guard.keys_tx {
+			self.note_client_peer(peer);
+			keys_tx.send_replace(keys);
+		} else {
+			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
+			return Err(ResumeSessionError::UpdateKeys);
+		}
+		Ok(())
+	}
+
 	/// A client asked to resume while a session is active. That client is
 	/// either another device or a reconnecting one whose old streams are
 	/// stale either way, so take the session over: stop it and launch a fresh
 	/// one under the resuming client's keys. Returns `false` when there was
 	/// nothing to take over, in which case the caller resumes as usual.
-	pub async fn preempt_session(&self, keys: SessionKeyData) -> Result<bool, ()> {
+	pub async fn preempt_session(&self, keys: SessionKeyData, peer: Option<std::net::SocketAddr>) -> Result<bool, ()> {
+		let _lifecycle = self.lifecycle.lock().await;
 		let context = {
 			let guard = self.inner.lock().await;
 			match guard.session.as_ref() {
@@ -481,18 +594,19 @@ impl SessionManager {
 			}
 		};
 		tracing::info!("A client is taking over the active session; restarting it for the new client.");
-		self.stop_session().await?;
+		self.stop_session_locked().await?;
 		let context = SessionContext {
 			keys: SessionKeys::new(keys.remote_input_key, keys.remote_input_key_id),
 			..context
 		};
-		self.initialize_session(context).await?;
-		self.launch_session().await?;
+		self.initialize_session_locked(context, peer).await?;
+		self.launch_session_locked().await?;
 		Ok(true)
 	}
 
 	/// Update the session keys for the active session.
-	pub(crate) async fn update_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
+	pub(crate) async fn update_keys(&self, keys: SessionKeyData, peer: Option<std::net::SocketAddr>) -> Result<(), ()> {
+		let _lifecycle = self.lifecycle.lock().await;
 		let guard = self.inner.lock().await;
 
 		if guard.stop.is_shutdown_triggered() {
@@ -506,6 +620,7 @@ impl SessionManager {
 		}
 
 		if let Some(keys_tx) = &guard.keys_tx {
+			self.note_client_peer(peer);
 			keys_tx.send_replace(keys);
 		} else {
 			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
@@ -516,14 +631,31 @@ impl SessionManager {
 	}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchSessionError {
+	Initialize,
+	Launch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeSessionError {
+	Preempt,
+	UpdateKeys,
+}
+
 /// Spawn a watchdog task to monitor the session for unexpected shutdowns.
-fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut SessionManagerInner) {
+fn spawn_session_watchdog(
+	inner: &Arc<Mutex<SessionManagerInner>>,
+	lifecycle: &Arc<Mutex<()>>,
+	guard: &mut SessionManagerInner,
+) {
 	if guard.stop_watcher.is_some() {
 		tracing::error!("Session watchdog already running, not spawning another.");
 		return;
 	}
 
 	let inner = inner.clone();
+	let lifecycle = lifecycle.clone();
 	let stop = guard.stop.clone();
 	let shutdown = guard.shutdown.clone();
 	let handle = tokio::spawn(async move {
@@ -541,13 +673,21 @@ fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut S
 			},
 		}
 
-		// First drop the session so that the application exits as soon as possible.
+		// Serialize teardown against `/launch`, `/resume`, and `/cancel` so no
+		// new session tries to bind UDP ports before `stop` finishes draining.
+		let _lifecycle = lifecycle.lock().await;
 		{
-			inner.lock().await.reset_session();
+			let mut guard = inner.lock().await;
+			if guard.session.is_none() {
+				return;
+			}
+			// Detach our own handle before `reset_session()` so it does not
+			// abort this task before `wait_for_session_shutdown` runs.
+			let _ = guard.stop_watcher.take();
+			guard.reset_session();
 		}
 
-		// Then wait for the session to shut down.
-		stop.wait_shutdown_complete().await;
+		let _ = wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await;
 	});
 	guard.stop_watcher = Some(handle);
 }

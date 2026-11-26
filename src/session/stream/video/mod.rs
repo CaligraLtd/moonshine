@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::frame::HdrModeState;
@@ -182,11 +183,11 @@ pub struct VideoStreamContext {
 
 /// Handle returned by `VideoStream::start` that gates the pipeline and packet handler.
 ///
-/// The pipeline and packet handler are spawned immediately but block on a `Notify`
-/// until `trigger()` is called on `StartB`.
+/// The pipeline and packet handler are spawned immediately but wait on a watch
+/// channel until `trigger()` is called on `StartB`.
 #[derive(Clone)]
 pub(crate) struct VideoStreamHandle {
-	notify: Arc<Notify>,
+	start_tx: watch::Sender<bool>,
 	idr_tx: broadcast::Sender<()>,
 	/// Reference frame invalidation requests, carrying the inclusive
 	/// `[first, last]` client frame-index range the client could not decode.
@@ -199,12 +200,7 @@ pub(crate) struct VideoStreamHandle {
 impl VideoStreamHandle {
 	/// Signal the video pipeline and packet handler to begin processing.
 	pub fn trigger(&self) {
-		// Call notify_one() twice instead of notify_waiters() because
-		// Notify only wakes tasks already .awaiting; notify_waiters()
-		// is a no-op if no task is waiting yet.  notify_one() stores
-		// a permit so the next notified().await completes immediately.
-		self.notify.notify_one();
-		self.notify.notify_one();
+		let _ = self.start_tx.send(true);
 	}
 
 	/// The client's report of one block of a frame that lost packets:
@@ -245,9 +241,9 @@ impl VideoStreamHandle {
 		let _ = self.reset_tx.send(());
 	}
 
-	/// Clone the start notify for external triggering (e.g. bench binary).
-	pub fn clone_start_notify(&self) -> Arc<Notify> {
-		self.notify.clone()
+	/// Clone the start trigger for external callers (e.g. bench binary).
+	pub fn clone_start_tx(&self) -> watch::Sender<bool> {
+		self.start_tx.clone()
 	}
 }
 
@@ -256,17 +252,20 @@ pub(crate) struct VideoStream {
 	frame_rx: crate::session::compositor::SharedFrameReceiver,
 	dmabuf_wanted: crate::session::compositor::DmabufWanted,
 	encoders: Arc<dyn encoder::EncoderFactory>,
+	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 }
 
 impl VideoStream {
+	#[allow(clippy::too_many_arguments)]
 	pub async fn new(
 		config: VideoStreamConfig,
 		address: String,
 		frame_rx: crate::session::compositor::SharedFrameReceiver,
 		dmabuf_wanted: crate::session::compositor::DmabufWanted,
 		encoders: Arc<dyn encoder::EncoderFactory>,
+		expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
@@ -287,6 +286,7 @@ impl VideoStream {
 			frame_rx,
 			dmabuf_wanted,
 			encoders,
+			expected_peer,
 			hdr_metadata_tx,
 			stats_tx,
 		})
@@ -305,6 +305,7 @@ impl VideoStream {
 			frame_rx,
 			dmabuf_wanted,
 			encoders,
+			expected_peer,
 			hdr_metadata_tx,
 			stats_tx,
 		} = self;
@@ -315,7 +316,7 @@ impl VideoStream {
 		}
 
 		// Gate for pipeline + packet handler.
-		let start_notify = Arc::new(Notify::new());
+		let (start_tx, start_rx) = watch::channel(false);
 
 		// IDR broadcast channel.
 		let (idr_tx, _idr_rx) = broadcast::channel(1);
@@ -332,10 +333,17 @@ impl VideoStream {
 
 		let loss = Arc::new(link::LossReports::default());
 
-		// Spawn packet handler — gated behind start_notify.
-		spawn_handle_video_packets(packet_rx, socket, loss.clone(), start_notify.clone(), stop.clone());
+		// Spawn packet handler — gated behind start_rx.
+		spawn_handle_video_packets(
+			packet_rx,
+			socket,
+			loss.clone(),
+			expected_peer,
+			start_rx.clone(),
+			stop.clone(),
+		);
 
-		// Spawn pipeline thread — gated behind start_notify.
+		// Spawn pipeline thread — gated behind start_rx.
 		VideoPipeline::new(
 			frame_rx,
 			dmabuf_wanted,
@@ -351,13 +359,13 @@ impl VideoStream {
 			loss.clone(),
 			stop.clone(),
 			hdr_metadata_tx,
-			start_notify.clone(),
+			start_rx,
 			stats_tx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
 		Ok(VideoStreamHandle {
-			notify: start_notify,
+			start_tx,
 			idr_tx,
 			invalidate_tx,
 			reset_tx,
@@ -370,20 +378,31 @@ fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<ShardBatch>,
 	socket: UdpGsoSocket,
 	link: Arc<link::LossReports>,
-	start: Arc<Notify>,
+	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+	mut start_rx: watch::Receiver<bool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 ) {
 	tokio::spawn(async move {
-		start.notified().await;
+		// Trigger session shutdown if we exit unexpectedly, and delay shutdown
+		// until the socket is dropped.
+		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
+		let _delay_stop = stop_session_manager.delay_shutdown_token();
+
+		let started = matches!(
+			stop_session_manager
+				.wrap_cancel(start_rx.wait_for(|&started| started))
+				.await,
+			Ok(Ok(_))
+		);
+		if !started {
+			tracing::debug!("Video packet stream stopped before start.");
+			return;
+		}
 
 		let mut buf = [0; 1024];
 		let mut client_address = None;
 		// Rate-limits the GSO-fallback warning.
 		let mut last_send_warn: Option<std::time::Instant> = None;
-
-		// Trigger session shutdown if we exit unexpectedly.
-		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
-		let _delay_stop = stop_session_manager.delay_shutdown_token();
 
 		while !stop_session_manager.is_shutdown_triggered() {
 			tokio::select! {
@@ -435,6 +454,11 @@ fn spawn_handle_video_packets(
 					};
 
 					if &buf[..len] == b"PING" {
+						let expected = *expected_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+						if !crate::peer_ip_matches(address, expected) {
+							tracing::warn!("Ignored video stream PING from unexpected peer {address}.");
+							continue;
+						}
 						tracing::trace!("Received video stream PING message from {address}.");
 						client_address = Some(address);
 					} else {

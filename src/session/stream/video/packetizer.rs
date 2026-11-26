@@ -116,8 +116,8 @@ pub(crate) struct Packetizer {
 	encrypt: bool,
 	/// AES-128-GCM cipher for video encryption, `None` when disabled or uninitialized.
 	cipher: Option<Aes128Gcm>,
-	/// Last seen `remote_input_key_id` — used to detect key rotation.
-	last_key_id: i64,
+	/// Whether the initial key has been loaded from `keys_rx`.
+	cipher_initialized: bool,
 	/// Monotonically increasing IV counter (one increment per encrypted shard).
 	gcm_iv_counter: u64,
 }
@@ -129,22 +129,22 @@ impl Packetizer {
 			keys_rx,
 			encrypt,
 			cipher: None,
-			last_key_id: i64::MIN,
+			cipher_initialized: false,
 			gcm_iv_counter: 0,
 		}
 	}
 
-	/// Update the cipher if the encryption key has rotated.
+	/// Update the cipher if the encryption key has not been loaded yet or rotated.
 	/// Called eagerly at the start of each `packetize()` call.
 	fn maybe_update_cipher(&mut self) {
 		if !self.encrypt {
 			return;
 		}
-		let keys = &*self.keys_rx.borrow();
-		if keys.remote_input_key_id == self.last_key_id {
+		if self.cipher_initialized && !self.keys_rx.has_changed().unwrap_or(false) {
 			return;
 		}
-		self.last_key_id = keys.remote_input_key_id;
+		let keys = self.keys_rx.borrow_and_update();
+		self.cipher_initialized = true;
 		if keys.remote_input_key.len() != 16 {
 			tracing::error!(
 				"Video encryption key must be exactly 16 bytes, got {}",
@@ -156,7 +156,10 @@ impl Packetizer {
 		let key = Key::<Aes128Gcm>::from_slice(&keys.remote_input_key);
 		self.cipher = Some(Aes128Gcm::new(key));
 		self.gcm_iv_counter = 0;
-		tracing::debug!("Video encryption cipher updated for key_id={}", self.last_key_id);
+		tracing::debug!(
+			"Video encryption cipher updated for key_id={}",
+			keys.remote_input_key_id
+		);
 	}
 
 	/// Pre-create FEC encoders for all possible block sizes to avoid
@@ -385,7 +388,11 @@ impl Packetizer {
 			}
 
 			// Encrypt each shard if video encryption is enabled.
-			if let Some(cipher) = &self.cipher {
+			if self.encrypt {
+				let Some(cipher) = &self.cipher else {
+					tracing::error!("Video encryption enabled but cipher is unavailable; dropping frame.");
+					return Err(());
+				};
 				for shard_index in 0..total_shards {
 					// Build the 12-byte IV: bytes 0..8 = counter (LE), byte 11 = 'V'.
 					let mut iv = [0u8; 12];

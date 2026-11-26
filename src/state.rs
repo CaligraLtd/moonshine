@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -11,6 +13,8 @@ struct StateData {
 	clients: HashSet<String>,
 	#[serde(default)]
 	paired_certs: HashSet<String>,
+	#[serde(default)]
+	client_certs: BTreeMap<String, String>,
 }
 
 impl StateData {
@@ -19,6 +23,7 @@ impl StateData {
 			unique_id: uuid::Uuid::new_v4().to_string(),
 			clients: Default::default(),
 			paired_certs: Default::default(),
+			client_certs: Default::default(),
 		}
 	}
 }
@@ -31,7 +36,11 @@ pub struct PersistentState {
 
 impl PersistentState {
 	pub(crate) fn new() -> Result<Self, ()> {
-		let path = state_directory()?.join("state.json");
+		Self::new_in(state_directory()?)
+	}
+
+	pub(crate) fn new_in(dir: PathBuf) -> Result<Self, ()> {
+		let path = dir.join("state.json");
 
 		let data = if path.exists() {
 			let serialized =
@@ -67,19 +76,43 @@ impl PersistentState {
 	pub(crate) fn save(&self) -> Result<(), ()> {
 		let data = self
 			.data
-			.read()
+			.write()
 			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		self.write_locked(&data)
+	}
+
+	fn write_locked(&self, data: &StateData) -> Result<(), ()> {
+		let serialized =
+			serde_json::to_string_pretty(data).map_err(|e| tracing::warn!("Failed to serialize state: {e}"))?;
 		let parent_dir = self
 			.path
 			.parent()
 			.ok_or_else(|| tracing::warn!("Failed to get state dir for file {:?}", self.path))?;
 		std::fs::create_dir_all(parent_dir).map_err(|e| tracing::warn!("Failed to create state dir: {e}"))?;
 
-		std::fs::write(
-			&self.path,
-			serde_json::to_string_pretty(&*data).map_err(|e| tracing::warn!("Failed to serialize state: {e}"))?,
-		)
-		.map_err(|e| tracing::warn!("Failed to save state file: {e}"))
+		let tmp_path = parent_dir.join(format!(
+			".state.json.tmp.{}.{}",
+			std::process::id(),
+			uuid::Uuid::new_v4()
+		));
+		let write_result = (|| -> std::io::Result<()> {
+			let mut file = std::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(&tmp_path)?;
+			file.write_all(serialized.as_bytes())?;
+			file.sync_all()?;
+			drop(file);
+			std::fs::rename(&tmp_path, &self.path)?;
+			Ok(())
+		})();
+		if let Err(e) = write_result {
+			let _ = std::fs::remove_file(&tmp_path);
+			tracing::warn!("Failed to save state file: {e}");
+			return Err(());
+		}
+		Ok(())
 	}
 
 	pub(crate) fn has_client(&self, client: String) -> Result<bool, ()> {
@@ -90,24 +123,29 @@ impl PersistentState {
 		Ok(data.clients.contains(&client))
 	}
 
-	pub(crate) fn add_client(&self, client: String) -> Result<bool, ()> {
-		let has_client = {
-			let mut data = self
-				.data
-				.write()
-				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
-			if data.clients.contains(&client) {
-				tracing::warn!("Failed to add client ('{client}'), client already exists.");
-				false
-			} else {
-				data.clients.insert(client);
-				true
+	pub(crate) fn add_paired_client(&self, client: String, fingerprint: Option<String>) -> Result<(), ()> {
+		let mut data = self
+			.data
+			.write()
+			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		let mut next = data.clone();
+		let mut changed = next.clients.insert(client.clone());
+		if let Some(fp) = fingerprint {
+			if let Some(previous) = next.client_certs.insert(client, fp.clone())
+				&& previous != fp
+			{
+				changed = true;
+				if !next.client_certs.values().any(|other| other == &previous) {
+					next.paired_certs.remove(&previous);
+				}
 			}
-		};
-		if has_client {
-			self.save()?;
+			changed |= next.paired_certs.insert(fp);
 		}
-		Ok(has_client)
+		if changed {
+			self.write_locked(&next)?;
+			*data = next;
+		}
+		Ok(())
 	}
 
 	pub(crate) fn has_paired_cert(&self, fingerprint: String) -> Result<bool, ()> {
@@ -116,22 +154,6 @@ impl PersistentState {
 			.read()
 			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
 		Ok(data.paired_certs.contains(&fingerprint))
-	}
-
-	pub(crate) fn add_paired_cert(&self, fingerprint: String) -> Result<bool, ()> {
-		let inserted = {
-			let mut data = self
-				.data
-				.write()
-				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
-			data.paired_certs.insert(fingerprint)
-		};
-		if inserted {
-			self.save()?;
-		} else {
-			tracing::warn!("Failed to add paired cert, already exists.");
-		}
-		Ok(inserted)
 	}
 
 	pub(crate) fn client_ids(&self) -> Result<Vec<String>, ()> {
@@ -144,34 +166,40 @@ impl PersistentState {
 		Ok(ids)
 	}
 
-	/// Forget a client id. The certificate fingerprints stay: a paired
-	/// certificate is not tied to one id on the wire, and the next pairing
-	/// with the same certificate is accepted without a PIN by
-	/// `has_paired_cert`. Remove those too so an unpaired device must pair
-	/// again from scratch.
 	pub(crate) fn remove_client(&self, client: &str) -> Result<bool, ()> {
-		let removed = {
-			let mut data = self
-				.data
-				.write()
-				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
-			data.clients.remove(client)
-		};
+		let mut data = self
+			.data
+			.write()
+			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		let mut next = data.clone();
+		let removed = next.clients.remove(client);
+		if let Some(fp) = next.client_certs.remove(client)
+			&& !next.client_certs.values().any(|other| other == &fp)
+		{
+			next.paired_certs.remove(&fp);
+		}
+		if next.clients.is_empty() {
+			next.paired_certs.clear();
+			next.client_certs.clear();
+		}
 		if removed {
-			self.save()?;
+			self.write_locked(&next)?;
+			*data = next;
 		}
 		Ok(removed)
 	}
 
 	pub(crate) fn remove_all_paired_certs(&self) -> Result<(), ()> {
-		{
-			let mut data = self
-				.data
-				.write()
-				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
-			data.paired_certs.clear();
-		}
-		self.save()
+		let mut data = self
+			.data
+			.write()
+			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		let mut next = data.clone();
+		next.paired_certs.clear();
+		next.client_certs.clear();
+		self.write_locked(&next)?;
+		*data = next;
+		Ok(())
 	}
 }
 
@@ -179,11 +207,16 @@ impl PersistentState {
 /// its identity. Upstream used `dirs::data_dir()/moonshine/`.
 pub(crate) fn state_directory() -> Result<PathBuf, ()> {
 	let base = match std::env::var_os("XDG_CONFIG_HOME") {
-		Some(value) if !value.is_empty() => PathBuf::from(value),
+		Some(value) if PathBuf::from(&value).is_absolute() => PathBuf::from(value),
 		_ => {
 			let home =
 				std::env::var_os("HOME").ok_or_else(|| tracing::error!("Neither XDG_CONFIG_HOME nor HOME is set."))?;
-			PathBuf::from(home).join(".config")
+			let home = PathBuf::from(home);
+			if !home.is_absolute() {
+				tracing::error!("HOME is not an absolute path.");
+				return Err(());
+			}
+			home.join(".config")
 		},
 	};
 	Ok(base.join("composer").join("moonlight"))

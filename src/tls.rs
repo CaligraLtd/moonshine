@@ -1,6 +1,7 @@
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -367,35 +368,49 @@ pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::erro
 	Ok((cert.pem(), key_pem))
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+	let dir = path
+		.parent()
+		.ok_or_else(|| format!("no parent directory for {}", path.display()))?;
+	std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+
+	let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("tls");
+	let tmp_path = dir.join(format!(
+		".{file_name}.{}.{}.tmp",
+		std::process::id(),
+		uuid::Uuid::new_v4()
+	));
+
+	let write_result = (|| -> std::io::Result<()> {
+		let mut file = OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.mode(mode)
+			.open(&tmp_path)?;
+		file.write_all(bytes)?;
+		file.sync_all()?;
+		std::fs::rename(&tmp_path, path)?;
+		Ok(())
+	})();
+
+	if let Err(e) = write_result {
+		let _ = std::fs::remove_file(&tmp_path);
+		return Err(format!("writing {}: {e}", path.display()));
+	}
+	Ok(())
+}
+
 /// Load existing TLS certificate and private key from disk, or create new ones if they don't exist.
 pub fn load_or_create_certificate(cert_path: &Path, key_path: &Path) -> Result<(String, String), ()> {
-	if !cert_path.exists() && !key_path.exists() {
+	if !cert_path.exists() || !key_path.exists() {
 		tracing::info!("No certificate found, creating a new one.");
 
 		let (cert, pkey) = create_certificate().map_err(|e| tracing::error!("Failed to create certificate: {e}"))?;
 
-		// Write certificate to file.
-		let cert_dir = cert_path
-			.parent()
-			.ok_or_else(|| tracing::error!("Failed to find parent directory for certificate file."))?;
-		std::fs::create_dir_all(cert_dir)
-			.map_err(|e| tracing::error!("Failed to create certificate directory: {e}"))?;
-		let mut certfile =
-			std::fs::File::create(cert_path).map_err(|e| tracing::error!("Failed to create certificate file: {e}"))?;
-		certfile
-			.write(cert.as_bytes())
-			.map_err(|e| tracing::error!("Failed to write PEM to file: {e}"))?;
-
-		// Write private key to file.
-		let key_dir = key_path
-			.parent()
-			.ok_or_else(|| tracing::error!("Failed to find parent directory for private key file."))?;
-		std::fs::create_dir_all(key_dir).map_err(|e| tracing::error!("Failed to create private key directory: {e}"))?;
-		let mut keyfile =
-			std::fs::File::create(key_path).map_err(|e| tracing::error!("Failed to create private key file: {e}"))?;
-		keyfile
-			.write(pkey.as_bytes())
-			.map_err(|e| tracing::error!("Failed to write private key to file: {e}"))?;
+		write_file_atomic(key_path, pkey.as_bytes(), 0o600)
+			.map_err(|e| tracing::error!("Failed to write private key: {e}"))?;
+		write_file_atomic(cert_path, cert.as_bytes(), 0o644)
+			.map_err(|e| tracing::error!("Failed to write certificate: {e}"))?;
 
 		tracing::debug!("Saved certificate to {}", cert_path.display());
 		tracing::debug!("Saved private key to {}", key_path.display());
@@ -408,5 +423,38 @@ pub fn load_or_create_certificate(cert_path: &Path, key_path: &Path) -> Result<(
 		let pkey = std::fs::read_to_string(key_path).map_err(|e| tracing::error!("Failed to read private key: {e}"))?;
 
 		Ok((cert, pkey))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::os::unix::fs::PermissionsExt;
+
+	use super::load_or_create_certificate;
+
+	#[test]
+	fn generated_private_key_has_mode_0600_and_reloads() {
+		let dir = std::env::temp_dir().join(format!(
+			"moonshine-tls-test-{}-{}",
+			std::process::id(),
+			uuid::Uuid::new_v4()
+		));
+		let cert_path = dir.join("cert.pem");
+		let key_path = dir.join("key.pem");
+
+		let (cert, key) = load_or_create_certificate(&cert_path, &key_path).expect("create cert");
+		let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+		assert_eq!(key_mode, 0o600);
+
+		let (reloaded_cert, reloaded_key) = load_or_create_certificate(&cert_path, &key_path).expect("reload cert");
+		assert_eq!(cert, reloaded_cert);
+		assert_eq!(key, reloaded_key);
+
+		// Missing key with stray cert regenerates a matching pair.
+		std::fs::remove_file(&key_path).unwrap();
+		let (_cert2, _key2) = load_or_create_certificate(&cert_path, &key_path).expect("regenerate pair");
+		assert!(key_path.exists());
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

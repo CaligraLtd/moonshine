@@ -35,6 +35,9 @@ pub(crate) struct PendingClient {
 	/// Salt provided by the client to use for encryption.
 	pub(crate) salt: [u8; 16],
 
+	/// When this pairing attempt began, for expiry.
+	pub(crate) created_at: Instant,
+
 	/// A channel that sends a notification when a PIN has been received for this client.
 	pub(crate) pin_notify: Arc<Notify>,
 
@@ -69,6 +72,12 @@ pub struct ClientManager {
 /// guess takes days, and an operator watching the log sees it.
 const PAIRING_ATTEMPTS_PER_WINDOW: usize = 5;
 const PAIRING_WINDOW: Duration = Duration::from_secs(300);
+const MAX_PENDING_CLIENTS: usize = 16;
+pub(crate) const PENDING_CLIENT_TTL: Duration = Duration::from_secs(120);
+
+fn prune_expired(pending: &mut BTreeMap<String, PendingClient>, now: Instant) {
+	pending.retain(|_, client| now.saturating_duration_since(client.created_at) <= PENDING_CLIENT_TTL);
+}
 
 impl ClientManager {
 	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
@@ -76,6 +85,20 @@ impl ClientManager {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
 			pairing_attempts: Arc::new(Mutex::new(VecDeque::new())),
 			state: PersistentState::new()?,
+			server_cert_pem,
+			server_private_key_pem,
+		})
+	}
+
+	pub fn new_in(
+		server_cert_pem: String,
+		server_private_key_pem: String,
+		state_dir: std::path::PathBuf,
+	) -> Result<Self, ()> {
+		Ok(Self {
+			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
+			pairing_attempts: Arc::new(Mutex::new(VecDeque::new())),
+			state: PersistentState::new_in(state_dir)?,
 			server_cert_pem,
 			server_private_key_pem,
 		})
@@ -103,10 +126,12 @@ impl ClientManager {
 
 	/// Ids of clients that have asked to pair and are waiting for a PIN.
 	pub fn pending_client_ids(&self) -> Vec<String> {
-		self.pending_clients
-			.read()
-			.map(|inner| inner.keys().cloned().collect())
-			.unwrap_or_default()
+		let now = Instant::now();
+		if let Ok(mut inner) = self.pending_clients.write() {
+			prune_expired(&mut inner, now);
+			return inner.keys().cloned().collect();
+		}
+		Vec::new()
 	}
 
 	/// Deliver the PIN the client is showing. `id` may be omitted when only
@@ -173,20 +198,48 @@ impl ClientManager {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
 		})?;
+		prune_expired(&mut inner, Instant::now());
+		if inner.contains_key(&pending_client.id) {
+			tracing::warn!(
+				"Pairing already in progress for client '{}'; refusing duplicate attempt.",
+				pending_client.id
+			);
+			return Err(());
+		}
+		if inner.len() >= MAX_PENDING_CLIENTS {
+			tracing::warn!("Too many pending pairing clients ({MAX_PENDING_CLIENTS}); refusing.");
+			return Err(());
+		}
 		inner.insert(pending_client.id.clone(), pending_client);
 		Ok(())
+	}
+
+	pub(crate) fn cancel_pairing(&self, id: &str, pin_notify: &Arc<Notify>) {
+		if let Ok(mut inner) = self.pending_clients.write()
+			&& inner
+				.get(id)
+				.is_some_and(|client| Arc::ptr_eq(&client.pin_notify, pin_notify))
+		{
+			inner.remove(id);
+		}
 	}
 
 	pub(crate) fn register_pin(&self, id: &str, pin: &str) -> Result<(), ()> {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
 		})?;
+		prune_expired(&mut inner, Instant::now());
 		let client = inner.get_mut(id).ok_or_else(|| {
 			tracing::warn!("No known client with id {id}");
 		})?;
+		if client.key.is_some() {
+			tracing::warn!("Client '{id}' already has a PIN registered.");
+			return Err(());
+		}
 		let key = create_key(&client.salt, pin).map_err(|e| tracing::warn!("Failed to create client key: {e}"))?;
 		client.key = Some(key);
-		client.pin_notify.notify_waiters();
+		client.created_at = Instant::now();
+		client.pin_notify.notify_one();
 		Ok(())
 	}
 
@@ -194,9 +247,20 @@ impl ClientManager {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
 		})?;
+		prune_expired(&mut inner, Instant::now());
+		if challenge.len() != 16 {
+			tracing::warn!("Expected 16-byte client challenge, got {} bytes.", challenge.len());
+			inner.remove(id);
+			return Err(());
+		}
 		let client = inner.get_mut(id).ok_or_else(|| {
 			tracing::warn!("No known client with id {id}");
 		})?;
+		if client.server_challenge.is_some() {
+			tracing::warn!("Duplicate client_challenge for '{id}'; aborting pairing.");
+			inner.remove(id);
+			return Err(());
+		}
 
 		let key = match &client.key {
 			Some(key) => key,
@@ -241,9 +305,23 @@ impl ClientManager {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
 		})?;
+		prune_expired(&mut inner, Instant::now());
+		if challenge_response.len() != 32 {
+			tracing::warn!(
+				"Expected 32-byte server challenge response, got {} bytes.",
+				challenge_response.len()
+			);
+			inner.remove(id);
+			return Err(());
+		}
 		let client = inner.get_mut(id).ok_or_else(|| {
 			tracing::warn!("No known client with id {id}");
 		})?;
+		if client.client_hash.is_some() {
+			tracing::warn!("Duplicate server_challenge_response for '{id}'; aborting pairing.");
+			inner.remove(id);
+			return Err(());
+		}
 
 		let key = match &client.key {
 			Some(key) => key,
@@ -273,28 +351,17 @@ impl ClientManager {
 		let mut inner = self.pending_clients.write().map_err(|poison| {
 			tracing::error!("RwLock poisoned: {poison}");
 		})?;
-		let client = inner.get_mut(id).ok_or_else(|| {
+		prune_expired(&mut inner, Instant::now());
+		let mut client = inner.remove(id).ok_or_else(|| {
 			tracing::warn!("No known client with id {id}");
 		})?;
-		verify_pairing_secret(client, client_secret)
+		verify_pairing_secret(&mut client, client_secret)
 			.map_err(|e| tracing::warn!("Failed to verify client pairing secret: {e}"))?;
 
 		let fingerprint = cert_pem_fingerprint(&client.pem);
-		if let Some(fp) = &fingerprint {
-			self.state
-				.add_paired_cert(fp.clone())
-				.map_err(|_| tracing::warn!("Failed to persist paired certificate: {fp}"))?;
-		}
-
-		let has_client = self
-			.state
-			.has_client(id.to_string())
-			.map_err(|_| tracing::warn!("Failed to check client paired status"))?;
-		if !has_client {
-			self.state
-				.add_client(id.to_string())
-				.map_err(|_| tracing::warn!("Failed to persist client '{id}'"))?;
-		}
+		self.state
+			.add_paired_client(id.to_string(), fingerprint)
+			.map_err(|_| tracing::warn!("Failed to persist paired client '{id}'"))?;
 
 		Ok(())
 	}
@@ -475,5 +542,108 @@ mod tests {
 			admit(&attempts, start + PAIRING_WINDOW + Duration::from_secs(1)),
 			"attempts age out once the window passes"
 		);
+	}
+
+	#[test]
+	fn unpair_revokes_paired_certificate_and_state_file_is_mode_0600() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = std::env::temp_dir().join(format!(
+			"moonshine-clients-test-{}-{}",
+			std::process::id(),
+			uuid::Uuid::new_v4()
+		));
+		let state = crate::state::PersistentState::new_in(dir.clone()).expect("persistent state");
+		let mode = std::fs::metadata(dir.join("state.json")).unwrap().permissions().mode() & 0o777;
+		assert_eq!(mode, 0o600);
+
+		state
+			.add_paired_client("client-a".into(), Some("fp-aaa".into()))
+			.expect("pair client-a");
+		state
+			.add_paired_client("client-b".into(), Some("fp-bbb".into()))
+			.expect("pair client-b");
+		assert!(state.has_paired_cert("fp-aaa".into()).unwrap());
+		assert!(state.has_paired_cert("fp-bbb".into()).unwrap());
+
+		// Re-pairing an existing client id with a new certificate must revoke
+		// its previous fingerprint rather than leaving it orphaned in paired_certs.
+		state
+			.add_paired_client("client-a".into(), Some("fp-aaa-v2".into()))
+			.expect("re-pair client-a");
+		assert!(!state.has_paired_cert("fp-aaa".into()).unwrap());
+		assert!(state.has_paired_cert("fp-aaa-v2".into()).unwrap());
+
+		assert!(state.remove_client("client-a").unwrap());
+		assert!(!state.has_paired_cert("fp-aaa-v2".into()).unwrap());
+		assert!(state.has_paired_cert("fp-bbb".into()).unwrap());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn pending_clients_enforce_cap_no_overwrite_and_challenge_length() {
+		let dir = std::env::temp_dir().join(format!(
+			"moonshine-pending-test-{}-{}",
+			std::process::id(),
+			uuid::Uuid::new_v4()
+		));
+		let manager = super::ClientManager::new_in(String::new(), String::new(), dir.clone()).expect("manager");
+
+		let make_pending = |id: &str| super::PendingClient {
+			id: id.to_string(),
+			salt: [1u8; 16],
+			pem: String::new(),
+			pin_notify: Arc::new(tokio::sync::Notify::new()),
+			created_at: Instant::now(),
+			key: None,
+			server_secret: None,
+			server_challenge: None,
+			client_hash: None,
+		};
+
+		let first_notify = Arc::new(tokio::sync::Notify::new());
+		manager
+			.start_pairing(super::PendingClient {
+				pin_notify: first_notify.clone(),
+				..make_pending("client-0")
+			})
+			.expect("first pending client");
+
+		// Duplicate id must be refused while active.
+		assert!(manager.start_pairing(make_pending("client-0")).is_err());
+
+		// Short challenge must fail and evict the pending entry.
+		manager.register_pin("client-0", "1234").expect("register pin");
+		assert!(manager.client_challenge("client-0", vec![0u8; 15]).is_err());
+		assert!(manager.pending_client_ids().is_empty());
+
+		// Fill up to MAX_PENDING_CLIENTS, then refuse the next one.
+		for i in 0..super::MAX_PENDING_CLIENTS {
+			manager
+				.start_pairing(make_pending(&format!("c-{i}")))
+				.expect("within cap");
+		}
+		assert!(manager.start_pairing(make_pending("overflow")).is_err());
+
+		// Registering a PIN near the expiry deadline refreshes created_at so
+		// the remaining pairing handshake steps do not get pruned.
+		let almost_expired = Instant::now() - super::PENDING_CLIENT_TTL + Duration::from_secs(1);
+		{
+			let mut pending = manager.pending_clients.write().unwrap();
+			pending.clear();
+			pending.insert(
+				"late-pin".to_string(),
+				super::PendingClient {
+					created_at: almost_expired,
+					..make_pending("late-pin")
+				},
+			);
+		}
+		manager.register_pin("late-pin", "1234").expect("register late pin");
+		let refreshed_at = manager.pending_clients.read().unwrap()["late-pin"].created_at;
+		assert!(refreshed_at > almost_expired);
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

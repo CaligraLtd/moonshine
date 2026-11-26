@@ -88,24 +88,12 @@ impl UdpGsoSocket {
 	/// `pace_bps` spreads the batch at that many bits a second; 0 leaves it
 	/// to `UNPACED_SHARDS` and `PACED_SHARDS`.
 	pub async fn send_batch(&self, batch: &ShardBatch, addr: std::net::SocketAddr, pace_bps: u32) -> u32 {
-		if self.udp_state.max_gso_segments() > 1 {
-			self.send_batch_gso(batch, addr, pace_bps).await
-		} else {
-			self.send_shards(batch.as_bytes(), batch.shard_size(), addr).await;
-			0
-		}
-	}
-
-	/// Send a batch as GSO chunks sized to the kernel's segment and datagram
-	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
-	/// `send` masks every error except `WouldBlock` as success, silently
-	/// discarding the batch.
-	async fn send_batch_gso(&self, batch: &ShardBatch, addr: std::net::SocketAddr, pace_bps: u32) -> u32 {
 		let shard_size = batch.shard_size();
 		if shard_size == 0 {
 			return 0;
 		}
-		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
+		let max_gso = self.udp_state.max_gso_segments();
+		let use_gso = max_gso > 1;
 
 		// A frame goes out as fast as the socket takes it up to
 		// `UNPACED_SHARDS`, and `PACED_SHARDS` every millisecond from there.
@@ -122,11 +110,14 @@ impl UdpGsoSocket {
 			.saturating_sub(UNPACED_SHARDS)
 			.div_ceil(PACED_SENDS)
 			.clamp(PACED_SHARDS, UNPACED_SHARDS);
-		let segments_per_send = segments_per_send.min(if pace_bps > 0 { SLOW_SHARDS } else { paced });
+		let mut chunk_shards = if pace_bps > 0 { SLOW_SHARDS } else { paced };
+		if use_gso {
+			chunk_shards = gso_segments_per_send(max_gso, shard_size).min(chunk_shards);
+		}
 		let mut sent_shards = 0;
 		let mut failed_chunks = 0u32;
 		let mut owed = std::time::Duration::ZERO;
-		for chunk in batch.as_bytes().chunks(segments_per_send * shard_size) {
+		for chunk in batch.as_bytes().chunks(chunk_shards * shard_size) {
 			if pace_bps > 0 {
 				if !owed.is_zero() {
 					tokio::time::sleep(owed).await;
@@ -136,6 +127,10 @@ impl UdpGsoSocket {
 				tokio::time::sleep(PACE).await;
 			}
 			sent_shards += chunk.len() / shard_size;
+			if !use_gso {
+				self.send_shards(chunk, shard_size, addr).await;
+				continue;
+			}
 			let transmit = Transmit {
 				destination: addr,
 				ecn: None,

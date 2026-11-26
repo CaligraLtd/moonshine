@@ -15,14 +15,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_shutdown::ShutdownManager;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use super::encoder::{EncoderFactory, EncoderRequest, VideoEncoder};
 use super::packetizer::Packetizer;
 use super::shard_batch::ShardBatch;
 use super::{FrameStats, VideoStreamConfig, VideoStreamContext};
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::frame::HdrModeState;
+use crate::session::compositor::{DMABUF_PIXELS, DMABUF_UNDECIDED, DMABUF_WANTED, frame::HdrModeState};
 use crate::session::manager::SessionShutdownReason;
 
 /// 90 kHz, the RTP clock Moonlight expects for video.
@@ -47,7 +47,7 @@ impl VideoPipeline {
 		loss: Arc<super::link::LossReports>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
-		start_notify: Arc<Notify>,
+		start_rx: watch::Receiver<bool>,
 		stats_tx: broadcast::Sender<FrameStats>,
 	) -> Result<(), ()> {
 		// SDR only; tell the control stream so it never asks the client to
@@ -70,7 +70,7 @@ impl VideoPipeline {
 					reset_rx,
 					loss,
 					stop,
-					start_notify,
+					start_rx,
 					stats_tx,
 				);
 			})
@@ -94,7 +94,7 @@ fn run(
 	mut reset_rx: broadcast::Receiver<()>,
 	loss: Arc<super::link::LossReports>,
 	stop: ShutdownManager<SessionShutdownReason>,
-	start_notify: Arc<Notify>,
+	mut start_rx: watch::Receiver<bool>,
 	stats_tx: broadcast::Sender<FrameStats>,
 ) {
 	let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
@@ -102,7 +102,6 @@ fn run(
 
 	// Wait for the client's first control message, as upstream does.
 	{
-		let notify = start_notify.clone();
 		let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 			Ok(runtime) => runtime,
 			Err(e) => {
@@ -112,7 +111,7 @@ fn run(
 		};
 		let started = runtime.block_on(async {
 			tokio::select! {
-				_ = notify.notified() => true,
+				res = start_rx.wait_for(|&started| started) => res.is_ok(),
 				_ = stop.wait_shutdown_triggered() => false,
 			}
 		});
@@ -136,7 +135,9 @@ fn run(
 	let dmabuf_wanted = DmabufWantedGuard(dmabuf_wanted);
 	if encoder.accepts_dmabuf() {
 		tracing::info!("Frames stay on the GPU (dma-buf import).");
-		dmabuf_wanted.set(true);
+		dmabuf_wanted.set(DMABUF_WANTED);
+	} else {
+		dmabuf_wanted.set(DMABUF_PIXELS);
 	}
 
 	let mut packetizer = Packetizer::new(context.encrypt_video, keys_rx);
@@ -183,17 +184,23 @@ fn run(
 
 		// A reset means a client reconnected: restart the numbering and send a
 		// keyframe, or it decodes into garbage.
-		if reset_rx.try_recv().is_ok() {
-			frame_number = 0;
-			sequence_number = 0;
-			encoder.request_keyframe();
-			key_frame_due = true;
+		match reset_rx.try_recv() {
+			Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_)) => {
+				frame_number = 0;
+				sequence_number = 0;
+				encoder.request_keyframe();
+				key_frame_due = true;
+			},
+			Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {},
 		}
 
-		if idr_rx.try_recv().is_ok() {
-			summary.key_frames_asked += 1;
-			link.key_frame_asked();
-			key_frame_owed = true;
+		match idr_rx.try_recv() {
+			Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_)) => {
+				summary.key_frames_asked += 1;
+				link.key_frame_asked();
+				key_frame_owed = true;
+			},
+			Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {},
 		}
 		// One key frame at a time: the request that follows a key frame at
 		// once is for the same loss, and is answered when the last has had
@@ -207,8 +214,16 @@ fn run(
 		// Every report since the last frame: the oldest lost frame is the
 		// one the encoder goes back past.
 		let mut first_lost = None;
-		while let Ok((first, _last)) = invalidate_rx.try_recv() {
-			first_lost = Some(first_lost.map_or(first, |earliest: u32| earliest.min(first)));
+		loop {
+			match invalidate_rx.try_recv() {
+				Ok((first, _last)) => {
+					first_lost = Some(first_lost.map_or(first, |earliest: u32| earliest.min(first)));
+				},
+				Err(broadcast::error::TryRecvError::Lagged(_)) => {
+					first_lost = Some(0);
+				},
+				Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+			}
 		}
 		if let Some(first_lost) = first_lost {
 			encoder.invalidate_reference_frames(u64::from(first_lost));
@@ -301,7 +316,7 @@ fn run(
 					Ok(encoded) => (std::time::Duration::ZERO, encode_started.elapsed(), encoded),
 					Err(e) => {
 						tracing::warn!("Failed to encode a dma-buf frame ({e}); reading frames back instead.");
-						dmabuf_wanted.set(false);
+						dmabuf_wanted.set(DMABUF_PIXELS);
 						if held {
 							encoder.set_refresh_quality(None);
 						}
@@ -426,18 +441,18 @@ fn run(
 }
 
 /// Owns the host's dma-buf flag for the life of the encoder thread, so the
-/// host goes back to readbacks as soon as the thread is gone.
+/// host goes back to undecided as soon as the thread is gone.
 struct DmabufWantedGuard(crate::session::compositor::DmabufWanted);
 
 impl DmabufWantedGuard {
-	fn set(&self, wanted: bool) {
-		self.0.store(wanted, std::sync::atomic::Ordering::Relaxed);
+	fn set(&self, state: u8) {
+		self.0.store(state, std::sync::atomic::Ordering::Relaxed);
 	}
 }
 
 impl Drop for DmabufWantedGuard {
 	fn drop(&mut self) {
-		self.set(false);
+		self.set(DMABUF_UNDECIDED);
 	}
 }
 

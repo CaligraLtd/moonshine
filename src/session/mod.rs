@@ -139,6 +139,7 @@ impl InitializedSession {
 		control_config: ControlStreamConfig,
 		address: String,
 		context: SessionContext,
+		expected_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 		bridge: self::compositor::SessionBridge,
@@ -156,12 +157,14 @@ impl InitializedSession {
 			handles.frame_rx,
 			handles.dmabuf_wanted,
 			handles.encoders,
+			expected_peer.clone(),
 			hdr_metadata_tx,
 			stop.clone(),
 			stats_tx,
 		)
 		.await?;
-		let control_stream = ControlStream::new(control_config, address, handles.input_tx, stop.clone())?;
+		let control_stream =
+			ControlStream::new(control_config, address, handles.input_tx, expected_peer, stop.clone())?;
 
 		Ok(Self {
 			context,
@@ -221,7 +224,7 @@ impl LaunchedSession {
 		stream_timeout: u64,
 		video_ctx: VideoStreamContext,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<(ActiveSession, Arc<tokio::sync::Notify>), ()> {
+	) -> Result<(ActiveSession, watch::Sender<bool>), ()> {
 		let Self {
 			context,
 			launched_compositor,
@@ -256,8 +259,8 @@ impl LaunchedSession {
 			.start(video_config, video_ctx, keys_rx, stop.clone())
 			.map_err(|()| tracing::error!("Failed to start video stream"))?;
 
-		// Clone the start notifies for external triggering (e.g. bench binary).
-		let video_start_notify = video_handle.clone_start_notify();
+		// Clone the start trigger for external callers (e.g. bench binary).
+		let video_start_tx = video_handle.clone_start_tx();
 
 		// Keep a handle to the video stream so a resuming client can reset its
 		// frame counters (see `ActiveSession::reset_video_stream`).
@@ -272,7 +275,7 @@ impl LaunchedSession {
 				context,
 				video_handle: video_handle_for_resume,
 			},
-			video_start_notify,
+			video_start_tx,
 		))
 	}
 }
