@@ -90,6 +90,10 @@ struct SessionManagerInner {
 	/// Watchdog task for monitoring unexpected session shutdowns.
 	stop_watcher: Option<tokio::task::JoinHandle<()>>,
 
+	/// Monotonic identifier for the current session so a stale watchdog task
+	/// whose cooperative abort has not yet run cannot tear down a newer session.
+	session_id: u64,
+
 	/// Trigger for the video pipeline start (used by bench / external callers).
 	video_start_tx: Option<watch::Sender<bool>>,
 
@@ -114,7 +118,10 @@ impl SessionManagerInner {
 	fn reset_session(&mut self) {
 		// Every teardown path ends here, so this is where the host learns the
 		// session is over (before a takeover's launch, on the same channel).
-		if self.session.is_some() {
+		// `keys_tx` stays set while `launch_session_locked` or `start_session`
+		// temporarily takes `session` across an await, so checking both keeps
+		// teardown from skipping `session_ended()` on error or cancellation.
+		if self.session.is_some() || self.keys_tx.is_some() {
 			self.bridge.session_ended();
 		}
 		if let Some(handle) = self.stop_watcher.take() {
@@ -188,6 +195,7 @@ impl SessionManager {
 			video_stream_context: None,
 			stats_tx: tokio::sync::broadcast::channel(256).0,
 			stop_watcher: None,
+			session_id: 0,
 			video_start_tx: None,
 			shutdown: shutdown.clone(),
 			client_peer: Arc::clone(&client_peer),
@@ -352,6 +360,7 @@ impl SessionManager {
 			},
 		};
 		guard.session = Some(SessionState::Initialized(session));
+		guard.session_id = guard.session_id.wrapping_add(1);
 
 		spawn_session_watchdog(&self.inner, &self.lifecycle, &mut guard);
 		tracing::info!("Session initialized successfully, waiting to be launched.");
@@ -398,8 +407,15 @@ impl SessionManager {
 				Ok(())
 			},
 			Err(()) => {
-				let mut guard = self.inner.lock().await;
-				guard.reset_session();
+				let (stop, shutdown) = {
+					let mut guard = self.inner.lock().await;
+					let stop = guard.stop.clone();
+					let shutdown = guard.shutdown.clone();
+					guard.reset_session();
+					(stop, shutdown)
+				};
+				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+				let _ = wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await;
 				tracing::error!("Failed to launch session, waiting for new session.");
 				Err(())
 			},
@@ -454,7 +470,7 @@ impl SessionManager {
 		let video_config = guard.video_config.clone();
 		let stream_timeout = guard.stream_timeout;
 		match launched
-			.start(video_config, stream_timeout, video_stream_context, stop)
+			.start(video_config, stream_timeout, video_stream_context, stop.clone())
 			.await
 		{
 			Ok((active, video_start_tx)) => {
@@ -463,7 +479,11 @@ impl SessionManager {
 				Ok(())
 			},
 			Err(()) => {
+				let shutdown = guard.shutdown.clone();
 				guard.reset_session();
+				drop(guard);
+				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+				let _ = wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await;
 				tracing::error!("Failed to start session streams.");
 				Err(())
 			},
@@ -479,9 +499,8 @@ impl SessionManager {
 	async fn stop_session_locked(&self) -> Result<(), ()> {
 		let (stop, shutdown) = {
 			let mut guard = self.inner.lock().await;
-			match guard.session {
-				Some(_) => {},
-				None => return Ok(()),
+			if guard.session.is_none() && guard.keys_tx.is_none() {
+				return Ok(());
 			}
 			let stop = guard.stop.clone();
 			let shutdown = guard.shutdown.clone();
@@ -538,7 +557,9 @@ impl SessionManager {
 		let context = {
 			let guard = self.inner.lock().await;
 			match guard.session.as_ref() {
-				Some(SessionState::Active(active)) => Some(active.context().clone()),
+				Some(session @ (SessionState::Active(_) | SessionState::Launched(_))) => {
+					Some(session.context().clone())
+				},
 				_ => None,
 			}
 		};
@@ -589,7 +610,7 @@ impl SessionManager {
 		let context = {
 			let guard = self.inner.lock().await;
 			match guard.session.as_ref() {
-				Some(SessionState::Active(active)) => active.context().clone(),
+				Some(session @ (SessionState::Active(_) | SessionState::Launched(_))) => session.context().clone(),
 				_ => return Ok(false),
 			}
 		};
@@ -643,6 +664,9 @@ pub(crate) enum ResumeSessionError {
 	UpdateKeys,
 }
 
+/// Maximum time a launched session may wait for RTSP PLAY before teardown.
+const LAUNCH_NEGOTIATION_TIMEOUT_SECS: u64 = 30;
+
 /// Spawn a watchdog task to monitor the session for unexpected shutdowns.
 fn spawn_session_watchdog(
 	inner: &Arc<Mutex<SessionManagerInner>>,
@@ -658,19 +682,54 @@ fn spawn_session_watchdog(
 	let lifecycle = lifecycle.clone();
 	let stop = guard.stop.clone();
 	let shutdown = guard.shutdown.clone();
+	let session_id = guard.session_id;
 	let handle = tokio::spawn(async move {
-		tokio::select! {
-			reason = stop.wait_shutdown_triggered() => {
-				if reason == SessionShutdownReason::UserStopped {
-					tracing::info!("Session shutdown requested by user.");
-				} else {
-					tracing::warn!("Session stopped unexpectedly (reason: {reason:?}), waiting for new session.");
-				}
-			},
-			_ = shutdown.wait_shutdown_triggered() => {
-				tracing::debug!("Global shutdown triggered, stopping active session.");
-				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
-			},
+		let launch_deadline = tokio::time::sleep(std::time::Duration::from_secs(LAUNCH_NEGOTIATION_TIMEOUT_SECS));
+		tokio::pin!(launch_deadline);
+		let mut launch_deadline_active = true;
+
+		loop {
+			tokio::select! {
+				reason = stop.wait_shutdown_triggered() => {
+					if reason == SessionShutdownReason::UserStopped {
+						tracing::info!("Session shutdown requested by user.");
+					} else {
+						tracing::warn!("Session stopped unexpectedly (reason: {reason:?}), waiting for new session.");
+					}
+					break;
+				},
+				_ = shutdown.wait_shutdown_triggered() => {
+					tracing::debug!("Global shutdown triggered, stopping active session.");
+					let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+					break;
+				},
+				_ = &mut launch_deadline, if launch_deadline_active => {
+					let _lifecycle = lifecycle.lock().await;
+					let should_timeout = {
+						let guard = inner.lock().await;
+						if guard.session_id != session_id {
+							return;
+						}
+						!matches!(guard.session.as_ref(), Some(SessionState::Active(_)))
+							&& (guard.session.is_some() || guard.keys_tx.is_some())
+					};
+					if should_timeout {
+						tracing::warn!("Launched session did not reach RTSP PLAY within {LAUNCH_NEGOTIATION_TIMEOUT_SECS}s; tearing down.");
+						let _ = stop.trigger_shutdown(SessionShutdownReason::ControlStreamStopped);
+						{
+							let mut guard = inner.lock().await;
+							if guard.session_id != session_id {
+								return;
+							}
+							let _ = guard.stop_watcher.take();
+							guard.reset_session();
+						}
+						let _ = wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await;
+						return;
+					}
+					launch_deadline_active = false;
+				},
+			}
 		}
 
 		// Serialize teardown against `/launch`, `/resume`, and `/cancel` so no
@@ -678,7 +737,7 @@ fn spawn_session_watchdog(
 		let _lifecycle = lifecycle.lock().await;
 		{
 			let mut guard = inner.lock().await;
-			if guard.session.is_none() {
+			if guard.session_id != session_id || (guard.session.is_none() && guard.keys_tx.is_none()) {
 				return;
 			}
 			// Detach our own handle before `reset_session()` so it does not
