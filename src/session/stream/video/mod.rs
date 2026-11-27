@@ -382,11 +382,18 @@ fn spawn_handle_video_packets(
 	mut start_rx: watch::Receiver<bool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 ) {
+	// Acquire the delay token synchronously before spawning so
+	// `wait_shutdown_complete` cannot return while the task still owns the
+	// bound UDP 47998 socket.
+	let delay_stop = stop_session_manager.delay_shutdown_token();
 	tokio::spawn(async move {
 		// Trigger session shutdown if we exit unexpectedly, and delay shutdown
 		// until the socket is dropped.
 		let _stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::VideoPacketHandlerStopped);
-		let _delay_stop = stop_session_manager.delay_shutdown_token();
+		let Ok(delay_stop) = delay_stop else {
+			drop(socket);
+			return;
+		};
 
 		let started = matches!(
 			stop_session_manager
@@ -396,6 +403,8 @@ fn spawn_handle_video_packets(
 		);
 		if !started {
 			tracing::debug!("Video packet stream stopped before start.");
+			drop(socket);
+			drop(delay_stop);
 			return;
 		}
 
@@ -469,5 +478,9 @@ fn spawn_handle_video_packets(
 		}
 
 		tracing::debug!("Video packet stream stopped.");
+		// Release UDP 47998 before releasing the shutdown delay token so an
+		// immediate reconnect or `/resume` takeover does not hit EADDRINUSE.
+		drop(socket);
+		drop(delay_stop);
 	});
 }

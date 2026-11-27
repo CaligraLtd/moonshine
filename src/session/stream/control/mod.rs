@@ -315,8 +315,16 @@ pub(crate) struct ControlStream {
 	stop: ShutdownManager<SessionShutdownReason>,
 	input_handler: InputHandler,
 	host: Host,
-	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 }
+
+/// Largest control-stream message Moonlight can send after ENet reassembly.
+/// Control messages use a 16-bit length plus a 3-byte header (65,539 B max);
+/// 128 KiB leaves room for protocol framing while blocking `tokio-enet`'s
+/// 32 MiB fragment-reassembly OOM amplification.
+const MAX_CONTROL_PACKET_SIZE: usize = 128 * 1024;
+/// Total bytes allowed across all in-flight ENet fragment reassembly buffers
+/// on the control peer.
+const MAX_CONTROL_WAITING_DATA: usize = 256 * 1024;
 
 impl ControlStream {
 	pub fn new(
@@ -342,7 +350,17 @@ impl ControlStream {
 			..Default::default()
 		};
 
-		let host = Host::new(host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
+		let mut host = Host::new(host_config).map_err(|e| tracing::error!("Failed to create enet host: {e}"))?;
+		host.set_maximum_packet_size(MAX_CONTROL_PACKET_SIZE);
+		host.set_maximum_waiting_data(MAX_CONTROL_WAITING_DATA);
+		host.set_packet_filter(Some(Box::new(move |peer_addr, _packet| {
+			let expected = *expected_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+			if !crate::peer_ip_matches(peer_addr, expected) {
+				tracing::trace!("Dropped control datagram from unexpected peer {peer_addr}");
+				return false;
+			}
+			true
+		})));
 
 		tracing::debug!("Listening for control messages on {:?}", socket_address);
 
@@ -350,7 +368,6 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
-			expected_peer,
 		})
 	}
 
@@ -365,9 +382,12 @@ impl ControlStream {
 			stop: stop_session_manager,
 			input_handler,
 			host,
-			expected_peer,
 		} = self;
 
+		// Acquire the delay token synchronously before spawning so
+		// `wait_shutdown_complete` cannot return while the task still owns
+		// UDP 47999.
+		let delay_stop = stop_session_manager.delay_shutdown_token().ok();
 		tokio::spawn(async move {
 			run_control_loop(
 				stream_timeout,
@@ -375,8 +395,8 @@ impl ControlStream {
 				video_handle,
 				context,
 				input_handler,
-				expected_peer,
 				stop_session_manager,
+				delay_stop,
 				hdr_metadata_rx,
 			)
 			.await;
@@ -568,13 +588,16 @@ async fn run_control_loop(
 	video_handle: VideoStreamHandle,
 	mut context: ControlStreamContext,
 	input_handler: InputHandler,
-	expected_peer: Arc<std::sync::Mutex<Option<SocketAddr>>>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
+	delay_stop: Option<async_shutdown::DelayShutdownToken<SessionShutdownReason>>,
 	mut hdr_metadata_rx: watch::Receiver<HdrModeState>,
 ) {
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
-	let _delay_stop = stop_session_manager.delay_shutdown_token();
+	let Some(delay_stop) = delay_stop else {
+		drop(host);
+		return;
+	};
 
 	let mut stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
 
@@ -618,14 +641,6 @@ async fn run_control_loop(
 			Ok(Some(Event::Connect { peer_id, .. })) => {
 				if connected_peer.is_some() {
 					tracing::warn!("Rejected additional control stream peer {peer_id:?}");
-					host.disconnect_now(peer_id, 0);
-					continue;
-				}
-				let expected = *expected_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-				if let Some(peer_addr) = host.peer(peer_id).map(|peer| peer.address())
-					&& !crate::peer_ip_matches(peer_addr, expected)
-				{
-					tracing::warn!("Rejected control stream connection from unexpected peer {peer_addr}");
 					host.disconnect_now(peer_id, 0);
 					continue;
 				}
@@ -768,6 +783,7 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+	drop(delay_stop);
 }
 
 #[cfg(test)]
@@ -855,5 +871,77 @@ mod tests {
 		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, u32::MAX, &ping), &key, &mut wrap).is_ok());
 		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, 0, &ping), &key, &mut wrap).is_ok());
 		assert!(decrypt_client_control_packet(&encrypt_client_packet(&key, u32::MAX, &ping), &key, &mut wrap).is_err());
+	}
+
+	#[tokio::test]
+	async fn enet_packet_filter_blocks_unexpected_connect_before_slot_allocation() {
+		let mut server = Host::new(HostConfig {
+			address: Some("127.0.0.1:0".parse().expect("valid addr")),
+			peer_count: 1,
+			channel_limit: 4,
+			..Default::default()
+		})
+		.expect("server host");
+		let server_addr = server.local_addr().expect("server addr");
+
+		// Only allow packets from a specific port so a spoofed/unexpected peer
+		// cannot claim slot 0 with a raw COMMAND_CONNECT.
+		let allowed_client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+			.await
+			.expect("allowed socket");
+		let allowed_addr = allowed_client.local_addr().expect("allowed addr");
+		drop(allowed_client);
+
+		server.set_maximum_packet_size(MAX_CONTROL_PACKET_SIZE);
+		server.set_maximum_waiting_data(MAX_CONTROL_WAITING_DATA);
+		server.set_packet_filter(Some(Box::new(move |peer_addr, _| peer_addr == allowed_addr)));
+
+		// An unexpected peer sends a valid ENet COMMAND_CONNECT.
+		let attacker = tokio::net::UdpSocket::bind("127.0.0.1:0")
+			.await
+			.expect("attacker socket");
+		let mut connect = vec![0u8; 52];
+		connect[0] = 0x8F;
+		connect[1] = 0xFF;
+		connect[4] = 0x82; // COMMAND_CONNECT | COMMAND_FLAG_ACKNOWLEDGE
+		connect[5] = 0xFF;
+		attacker.send_to(&connect, server_addr).await.expect("send connect");
+
+		assert!(
+			server
+				.service(Duration::from_millis(25))
+				.await
+				.expect("service")
+				.is_none()
+		);
+		assert_eq!(
+			server.peer(tokio_enet::PeerId(0)).expect("slot 0").state(),
+			tokio_enet::PeerState::Disconnected
+		);
+	}
+
+	#[tokio::test]
+	async fn enet_wildcard_socket_rejects_local_reuseaddr_port_hijack() {
+		let server = Host::new(HostConfig {
+			address: Some("0.0.0.0:0".parse().expect("valid addr")),
+			peer_count: 1,
+			channel_limit: 2,
+			..Default::default()
+		})
+		.expect("server host");
+		let port = server.local_addr().expect("server addr").port();
+
+		let hijack = socket2::Socket::new(
+			socket2::Domain::IPV4,
+			socket2::Type::DGRAM,
+			Some(socket2::Protocol::UDP),
+		)
+		.expect("socket");
+		hijack.set_reuse_address(true).expect("reuseaddr");
+		let target: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
+		assert!(
+			hijack.bind(&target.into()).is_err(),
+			"another socket with SO_REUSEADDR must not hijack the ENet control port"
+		);
 	}
 }
