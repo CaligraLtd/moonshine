@@ -12,6 +12,7 @@ use crate::session::SessionKeys;
 use crate::session::SessionKeysSender;
 use crate::session::SessionState;
 use crate::session::compositor::CompositorConfig;
+use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
@@ -53,6 +54,8 @@ struct SessionManagerInner {
 	video_config: VideoStreamConfig,
 
 	/// Configuration for the audio stream.
+	audio_config: AudioStreamConfig,
+
 	/// Handed to the one session at a time this host serves.
 	bridge: crate::session::compositor::SessionBridge,
 
@@ -83,6 +86,7 @@ struct SessionManagerInner {
 
 	/// Stream contexts received via RTSP ANNOUNCE, consumed by `start_session`.
 	video_stream_context: Option<VideoStreamContext>,
+	audio_stream_context: Option<AudioStreamContext>,
 
 	/// Broadcast sender for per-frame encoding statistics.
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
@@ -94,8 +98,9 @@ struct SessionManagerInner {
 	/// whose cooperative abort has not yet run cannot tear down a newer session.
 	session_id: u64,
 
-	/// Trigger for the video pipeline start (used by bench / external callers).
+	/// Triggers for the video and audio pipelines (used by bench / external callers).
 	video_start_tx: Option<watch::Sender<bool>>,
+	audio_start_tx: Option<watch::Sender<bool>>,
 
 	/// Shutdown manager for the entire application.
 	shutdown: ShutdownManager<ShutdownReason>,
@@ -130,7 +135,9 @@ impl SessionManagerInner {
 		self.session = None;
 		self.keys_tx = None;
 		self.video_stream_context = None;
+		self.audio_stream_context = None;
 		self.video_start_tx = None;
+		self.audio_start_tx = None;
 		self.stop = ShutdownManager::new();
 		*self.client_peer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
 	}
@@ -167,6 +174,7 @@ impl SessionManager {
 	pub fn new(
 		compositor_config: CompositorConfig,
 		video_config: VideoStreamConfig,
+		audio_config: AudioStreamConfig,
 		bridge: crate::session::compositor::SessionBridge,
 		encoders: Arc<dyn crate::session::stream::video::encoder::EncoderFactory>,
 		control_config: ControlStreamConfig,
@@ -184,6 +192,7 @@ impl SessionManager {
 		let inner = SessionManagerInner {
 			compositor_config,
 			video_config,
+			audio_config,
 			control_config,
 			address,
 			stream_timeout,
@@ -193,10 +202,12 @@ impl SessionManager {
 			stop: ShutdownManager::new(),
 			keys_tx: None,
 			video_stream_context: None,
+			audio_stream_context: None,
 			stats_tx: tokio::sync::broadcast::channel(256).0,
 			stop_watcher: None,
 			session_id: 0,
 			video_start_tx: None,
+			audio_start_tx: None,
 			shutdown: shutdown.clone(),
 			client_peer: Arc::clone(&client_peer),
 			_trigger_token: trigger_token,
@@ -252,19 +263,23 @@ impl SessionManager {
 		if let Some(start_tx) = inner.video_start_tx.as_ref() {
 			let _ = start_tx.send(true);
 		}
+		if let Some(start_tx) = inner.audio_start_tx.as_ref() {
+			let _ = start_tx.send(true);
+		}
 	}
 
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
 	pub async fn set_stream_context(
 		&self,
 		video_stream_context: VideoStreamContext,
-		_audio_stream_context: AudioStreamContext,
+		audio_stream_context: AudioStreamContext,
 	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
 		match guard.session.as_ref() {
 			Some(SessionState::Launched(_)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				guard.video_stream_context = Some(video_stream_context);
+				guard.audio_stream_context = Some(audio_stream_context);
 				Ok(())
 			},
 			Some(SessionState::Initialized(_)) => {
@@ -333,6 +348,7 @@ impl SessionManager {
 
 		let compositor_config = guard.compositor_config.clone();
 		let video_config = guard.video_config.clone();
+		let audio_config = guard.audio_config.clone();
 		let control_config = guard.control_config.clone();
 		let address = guard.address.clone();
 		let stop = guard.stop.clone();
@@ -342,6 +358,7 @@ impl SessionManager {
 		let session = match InitializedSession::new(
 			compositor_config,
 			video_config,
+			audio_config,
 			control_config,
 			address,
 			context,
@@ -428,7 +445,7 @@ impl SessionManager {
 	/// successfully constructed. Returns `Err(())` if any stream fails to initialize.
 	pub async fn start_session(&self) -> Result<(), ()> {
 		let _lifecycle = self.lifecycle.lock().await;
-		let (launched, video_stream_context, stop) = {
+		let (launched, video_stream_context, audio_stream_context, stop) = {
 			let mut guard = self.inner.lock().await;
 			match guard.session.as_ref() {
 				Some(SessionState::Launched(_)) => {
@@ -436,10 +453,14 @@ impl SessionManager {
 						tracing::error!("StartSession rejected: VideoStreamContext not set");
 						return Err(());
 					};
+					let Some(audio_stream_context) = guard.audio_stream_context.take() else {
+						tracing::error!("StartSession rejected: AudioStreamContext not set");
+						return Err(());
+					};
 					let Some(SessionState::Launched(launched)) = guard.session.take() else {
 						unreachable!();
 					};
-					(launched, video_stream_context, guard.stop.clone())
+					(launched, video_stream_context, audio_stream_context, guard.stop.clone())
 				},
 				Some(SessionState::Initialized(_)) => {
 					tracing::warn!("StartSession rejected: session not yet launched");
@@ -470,12 +491,19 @@ impl SessionManager {
 		let video_config = guard.video_config.clone();
 		let stream_timeout = guard.stream_timeout;
 		match launched
-			.start(video_config, stream_timeout, video_stream_context, stop.clone())
+			.start(
+				video_config,
+				stream_timeout,
+				video_stream_context,
+				audio_stream_context,
+				stop.clone(),
+			)
 			.await
 		{
-			Ok((active, video_start_tx)) => {
+			Ok((active, video_start_tx, audio_start_tx)) => {
 				guard.session = Some(SessionState::Active(active));
 				guard.video_start_tx = Some(video_start_tx);
+				guard.audio_start_tx = Some(audio_start_tx);
 				Ok(())
 			},
 			Err(()) => {

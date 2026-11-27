@@ -17,6 +17,7 @@ use crate::session::compositor::{
 	input::CompositorInputEvent,
 };
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::audio::AudioStreamHandle;
 use crate::session::stream::video::VideoStreamHandle;
 
 mod feedback;
@@ -376,6 +377,7 @@ impl ControlStream {
 		stream_timeout: u64,
 		context: ControlStreamContext,
 		video_handle: VideoStreamHandle,
+		audio_handle: AudioStreamHandle,
 		hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	) {
 		let Self {
@@ -393,6 +395,7 @@ impl ControlStream {
 				stream_timeout,
 				host,
 				video_handle,
+				audio_handle,
 				context,
 				input_handler,
 				stop_session_manager,
@@ -586,6 +589,7 @@ async fn run_control_loop(
 	stream_timeout: u64,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
+	audio_handle: AudioStreamHandle,
 	mut context: ControlStreamContext,
 	input_handler: InputHandler,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
@@ -701,6 +705,7 @@ async fn run_control_loop(
 					},
 					ControlMessage::StartB => {
 						video_handle.trigger();
+						audio_handle.trigger();
 						send_hdr_mode = context.hdr;
 					},
 					ControlMessage::Ping => {

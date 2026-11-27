@@ -6,6 +6,9 @@ use tokio::sync::watch;
 
 use crate::session::compositor::CompositorConfig;
 use crate::session::stream::audio::AudioChannels;
+use crate::session::stream::audio::AudioStream;
+use crate::session::stream::audio::AudioStreamConfig;
+use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStream;
 use crate::session::stream::control::ControlStreamContext;
 use crate::session::stream::video::FrameStats;
@@ -125,6 +128,7 @@ impl SessionState {
 pub(crate) struct InitializedSession {
 	context: SessionContext,
 	compositor: Compositor,
+	audio_stream: AudioStream,
 	video_stream: VideoStream,
 	control_stream: ControlStream,
 	hdr_metadata_rx: watch::Receiver<HdrModeState>,
@@ -136,6 +140,7 @@ impl InitializedSession {
 	pub(crate) async fn new(
 		compositor_config: CompositorConfig,
 		video_config: VideoStreamConfig,
+		audio_config: AudioStreamConfig,
 		control_config: ControlStreamConfig,
 		address: String,
 		context: SessionContext,
@@ -148,9 +153,18 @@ impl InitializedSession {
 		// Create HDR metadata watch channel.
 		let (hdr_metadata_tx, hdr_metadata_rx) = watch::channel(HdrModeState::new(context.hdr));
 
-		// Create compositor, video stream and control stream.
+		// Create compositor, audio stream, video stream and control stream.
 		let (compositor, handles) =
 			Compositor::new(compositor_config, (&context).into(), stop.clone(), bridge, encoders);
+		let audio_stream = AudioStream::new(
+			audio_config,
+			address.clone(),
+			handles.audio_rx,
+			handles.audio_wanted,
+			expected_peer.clone(),
+			stop.clone(),
+		)
+		.await?;
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
@@ -169,6 +183,7 @@ impl InitializedSession {
 		Ok(Self {
 			context,
 			compositor,
+			audio_stream,
 			video_stream,
 			control_stream,
 			hdr_metadata_rx,
@@ -186,6 +201,7 @@ impl InitializedSession {
 		let Self {
 			context,
 			compositor,
+			audio_stream,
 			video_stream,
 			control_stream,
 			hdr_metadata_rx,
@@ -196,6 +212,7 @@ impl InitializedSession {
 
 		Ok(LaunchedSession {
 			context,
+			audio_stream,
 			video_stream,
 			launched_compositor,
 			control_stream,
@@ -207,6 +224,7 @@ impl InitializedSession {
 /// Launched session state — compositor and app running, waiting for RTSP negotiation.
 pub(crate) struct LaunchedSession {
 	context: SessionContext,
+	audio_stream: AudioStream,
 	video_stream: VideoStream,
 	launched_compositor: LaunchedCompositor,
 	control_stream: ControlStream,
@@ -223,11 +241,13 @@ impl LaunchedSession {
 		video_config: VideoStreamConfig,
 		stream_timeout: u64,
 		video_ctx: VideoStreamContext,
+		audio_ctx: AudioStreamContext,
 		stop: ShutdownManager<SessionShutdownReason>,
-	) -> Result<(ActiveSession, watch::Sender<bool>), ()> {
+	) -> Result<(ActiveSession, watch::Sender<bool>, watch::Sender<bool>), ()> {
 		let Self {
 			context,
 			launched_compositor,
+			audio_stream,
 			video_stream,
 			control_stream,
 			hdr_metadata_rx,
@@ -256,11 +276,17 @@ impl LaunchedSession {
 
 		// Start video stream — gated, returns VideoStreamHandle.
 		let video_handle = video_stream
-			.start(video_config, video_ctx, keys_rx, stop.clone())
+			.start(video_config, video_ctx, keys_rx.clone(), stop.clone())
 			.map_err(|()| tracing::error!("Failed to start video stream"))?;
 
-		// Clone the start trigger for external callers (e.g. bench binary).
+		// Start audio stream — gated, returns AudioStreamHandle.
+		let audio_handle = audio_stream
+			.start(audio_ctx, keys_rx)
+			.map_err(|()| tracing::error!("Failed to start audio stream"))?;
+
+		// Clone the start triggers for external callers (e.g. bench binary).
 		let video_start_tx = video_handle.clone_start_tx();
+		let audio_start_tx = audio_handle.clone_start_tx();
 
 		// Keep a handle to the video stream so a resuming client can reset its
 		// frame counters (see `ActiveSession::reset_video_stream`).
@@ -268,7 +294,7 @@ impl LaunchedSession {
 
 		// Start control stream — receives both handles.
 		let control_ctx = ControlStreamContext::new(&context, hdr_effective);
-		control_stream.start(stream_timeout, control_ctx, video_handle, hdr_metadata_rx);
+		control_stream.start(stream_timeout, control_ctx, video_handle, audio_handle, hdr_metadata_rx);
 
 		Ok((
 			ActiveSession {
@@ -276,6 +302,7 @@ impl LaunchedSession {
 				video_handle: video_handle_for_resume,
 			},
 			video_start_tx,
+			audio_start_tx,
 		))
 	}
 }

@@ -72,26 +72,37 @@ pub const DMABUF_WANTED: u8 = 2;
 
 pub type DmabufWanted = std::sync::Arc<std::sync::atomic::AtomicU8>;
 
+/// The receiving end of the PCM audio channel from Composer's PipeWire sink.
+pub type SharedAudioReceiver = std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>>;
+
+/// Whether an audio stream is currently consuming PCM chunks. When false, the
+/// PipeWire callback skips copying samples into the channel.
+pub type AudioWanted = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
 /// Why the host would turn a client away now, when it would: a launch or
 /// resume request is answered with it, where the client can show it. Left
 /// to the session's start, a refusal reaches the client as a failed RTSP
 /// handshake, and Moonlight then says to check the firewall.
 pub type LaunchRefusal = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
-/// The two channel ends the session wires into the video and control streams.
+/// The channel ends the session wires into the video, audio and control streams.
 pub(crate) struct CompositorHandles {
 	pub frame_rx: SharedFrameReceiver,
 	pub dmabuf_wanted: DmabufWanted,
+	pub audio_rx: SharedAudioReceiver,
+	pub audio_wanted: AudioWanted,
 	pub input_tx: calloop::channel::Sender<CompositorInputEvent>,
 	pub encoders: Arc<dyn EncoderFactory>,
 }
 
-/// The host's half of the bridge: frames go in here; input, session start
-/// and session end come out of one calloop channel, so the host inserts it
-/// straight into its event loop and sees the events in order.
+/// The host's half of the bridge: frames and PCM go in here; input, session
+/// start and session end come out of one calloop channel, so the host inserts
+/// it straight into its event loop and sees the events in order.
 pub struct CompositorBridge {
 	pub frame_tx: std::sync::mpsc::SyncSender<ExportedFrame>,
 	pub dmabuf_wanted: DmabufWanted,
+	pub audio_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+	pub audio_wanted: AudioWanted,
 	pub launch_refusal: LaunchRefusal,
 	pub input_rx: calloop::channel::Channel<CompositorInputEvent>,
 }
@@ -102,19 +113,25 @@ pub fn bridge() -> (SessionBridge, CompositorBridge) {
 	// One frame of slack: the compositor never blocks, and the encoder never
 	// works on a stale picture when it falls behind.
 	let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(1);
+	let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(32);
 	let (input_tx, input_rx) = calloop::channel::channel();
 	let dmabuf_wanted = DmabufWanted::default();
+	let audio_wanted = AudioWanted::default();
 	let launch_refusal = LaunchRefusal::default();
 	(
 		SessionBridge {
 			frame_rx: std::sync::Arc::new(std::sync::Mutex::new(frame_rx)),
 			dmabuf_wanted: dmabuf_wanted.clone(),
+			audio_rx: std::sync::Arc::new(std::sync::Mutex::new(audio_rx)),
+			audio_wanted: audio_wanted.clone(),
 			launch_refusal: launch_refusal.clone(),
 			input_tx,
 		},
 		CompositorBridge {
 			frame_tx,
 			dmabuf_wanted,
+			audio_tx,
+			audio_wanted,
 			launch_refusal,
 			input_rx,
 		},
@@ -150,6 +167,8 @@ impl Compositor {
 		let SessionBridge {
 			frame_rx,
 			dmabuf_wanted,
+			audio_rx,
+			audio_wanted,
 			launch_refusal: _,
 			input_tx,
 		} = bridge;
@@ -169,6 +188,8 @@ impl Compositor {
 			CompositorHandles {
 				frame_rx,
 				dmabuf_wanted,
+				audio_rx,
+				audio_wanted,
 				input_tx,
 				encoders,
 			},
@@ -201,6 +222,8 @@ impl Compositor {
 pub struct SessionBridge {
 	pub frame_rx: SharedFrameReceiver,
 	pub dmabuf_wanted: DmabufWanted,
+	pub audio_rx: SharedAudioReceiver,
+	pub audio_wanted: AudioWanted,
 	pub launch_refusal: LaunchRefusal,
 	pub input_tx: calloop::channel::Sender<CompositorInputEvent>,
 }

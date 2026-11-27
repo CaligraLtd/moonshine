@@ -445,7 +445,11 @@ impl RtspServer {
 		};
 
 		let packet_duration: u32 = match get_sdp_attribute(&sdp_session, "x-nv-aqos.packetDuration") {
-			Ok(packet_duration) => packet_duration,
+			Ok(packet_duration) if matches!(packet_duration, 5 | 10 | 20 | 40 | 60) => packet_duration,
+			Ok(packet_duration) => {
+				tracing::warn!("Invalid x-nv-aqos.packetDuration in SDP session: {packet_duration}");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
 			Err(()) => {
 				tracing::warn!("Failed to parse x-nv-aqos.packetDuration in SDP session.");
 				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
