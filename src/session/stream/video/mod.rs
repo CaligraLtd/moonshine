@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::frame::{ExportedFrame, HdrModeState};
+use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 
+pub mod encoder;
 mod gso_socket;
 mod packetizer;
 mod pipeline;
@@ -237,7 +238,9 @@ impl VideoStreamHandle {
 
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
-	frame_rx: std::sync::mpsc::Receiver<ExportedFrame>,
+	frame_rx: crate::session::compositor::SharedFrameReceiver,
+	dmabuf_wanted: crate::session::compositor::DmabufWanted,
+	encoders: Arc<dyn encoder::EncoderFactory>,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
 }
@@ -246,7 +249,9 @@ impl VideoStream {
 	pub async fn new(
 		config: VideoStreamConfig,
 		address: String,
-		frame_rx: std::sync::mpsc::Receiver<ExportedFrame>,
+		frame_rx: crate::session::compositor::SharedFrameReceiver,
+		dmabuf_wanted: crate::session::compositor::DmabufWanted,
+		encoders: Arc<dyn encoder::EncoderFactory>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
@@ -265,6 +270,8 @@ impl VideoStream {
 		Ok(Self {
 			socket,
 			frame_rx,
+			dmabuf_wanted,
+			encoders,
 			hdr_metadata_tx,
 			stats_tx,
 		})
@@ -281,6 +288,8 @@ impl VideoStream {
 		let Self {
 			socket,
 			frame_rx,
+			dmabuf_wanted,
+			encoders,
 			hdr_metadata_tx,
 			stats_tx,
 		} = self;
@@ -312,6 +321,8 @@ impl VideoStream {
 		// Spawn pipeline thread — gated behind start_notify.
 		VideoPipeline::new(
 			frame_rx,
+			dmabuf_wanted,
+			encoders,
 			config,
 			context,
 			keys_rx,

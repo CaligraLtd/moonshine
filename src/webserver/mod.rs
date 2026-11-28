@@ -3,11 +3,10 @@ use std::{
 	convert::Infallible,
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
-	str::FromStr,
 };
 
 use async_shutdown::ShutdownManager;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::{
 	Method, Request, Response, StatusCode,
 	body::Bytes,
@@ -15,8 +14,6 @@ use hyper::{
 	service::service_fn,
 };
 use hyper_util::rt::tokio::TokioIo;
-use image::ImageFormat;
-use image::imageops::FilterType;
 use network_interface::NetworkInterfaceConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -76,6 +73,9 @@ impl Default for WebserverConfig {
 }
 
 // The negative fourth value is to indicate that we are following the protocol introduced with Sunshine.
+/// `ServerCodecModeSupport` bit for HEVC Main, matching Sunshine.
+const SCM_HEVC_MAIN: u32 = 0x100;
+
 const SERVERINFO_APP_VERSION: &str = "7.1.431.-1";
 const SERVERINFO_GFE_VERSION: &str = "3.23.0.74";
 
@@ -321,11 +321,7 @@ impl Webserver {
 		https: bool,
 		peer_cert_fingerprint: Option<String>,
 	) -> Result<Response<Full<Bytes>>, Infallible> {
-		let params = request
-			.uri()
-			.query()
-			.map(|v| url::form_urlencoded::parse(v.as_bytes()).into_owned().collect())
-			.unwrap_or_default();
+		let params = request.uri().query().map(parse_query).unwrap_or_default();
 
 		tracing::debug!("Received {} request for {}.", request.method(), request.uri().path());
 
@@ -337,12 +333,6 @@ impl Webserver {
 						return Ok(resp);
 					}
 					self.app_list()
-				},
-				(&Method::GET, "/appasset") => {
-					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
-						return Ok(resp);
-					}
-					self.app_asset(params)
 				},
 				(&Method::GET, "/pair") => {
 					if !self.webserver_config.enable_pairing {
@@ -403,18 +393,6 @@ impl Webserver {
 					)
 					.await
 				},
-				(&Method::GET, "/pin") => {
-					if !self.webserver_config.enable_pairing {
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					self.pin(params)
-				},
-				(&Method::POST, "/submit-pin") => {
-					if !self.webserver_config.enable_pairing {
-						return Ok(bad_request("Pairing is disabled.".to_string()));
-					}
-					self.submit_pin(request).await
-				},
 				(&Method::GET, "/unpair") => self.unpair(params).await,
 				(method, uri) => {
 					tracing::warn!("Unhandled {method} request with URI '{uri}'");
@@ -445,96 +423,6 @@ impl Webserver {
 		response
 			.headers_mut()
 			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
-		response
-	}
-
-	fn app_asset(&self, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
-		let application_id = match params.remove("appid") {
-			Some(application_id) => application_id,
-			None => {
-				let message = format!("Expected 'appasset' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-		let application_id: i32 = match application_id.parse() {
-			Ok(application_id) => application_id,
-			Err(e) => {
-				let message = format!("Failed to parse application ID: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let application = match self.applications.iter().find(|&a| a.id() == application_id) {
-			Some(application) => application,
-			None => {
-				let message = format!("Couldn't find application with ID {}.", application_id - 1);
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let boxart_path = match &application.boxart {
-			Some(boxart) => boxart,
-			None => {
-				let message = format!("No boxart defined for app '{}'.", application.title);
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-		let boxart_path = boxart_path.to_string_lossy();
-		let boxart_path = match shellexpand::full(&boxart_path) {
-			Ok(boxart_path) => boxart_path,
-			Err(e) => {
-				let message = format!("Failed to expand boxart path: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-		let boxart_path = match PathBuf::from_str(&boxart_path) {
-			Ok(boxart_path) => boxart_path,
-			Err(e) => {
-				let message = format!("Failed to create boxart path: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let image_bytes = match std::fs::read(&boxart_path) {
-			Ok(bytes) => bytes,
-			Err(e) => {
-				let message = format!("Failed to read boxart at '{}': {e}", boxart_path.display());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let asset = match image::load_from_memory(&image_bytes) {
-			Ok(asset) => asset,
-			Err(e) => {
-				let message = format!("Failed to load boxart at '{}': {e}", boxart_path.display());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		// Moonlight displays box art at a fixed 200x267 pixel area using stretch mode.
-		// Icons that don't match this ratio (e.g. square desktop icons) get distorted.
-		// Fit the image into a 600x801 canvas (same ratio as 200:267), preserving aspect ratio, centered.
-		let asset = fit_to_boxart(asset);
-
-		let mut buffer = std::io::Cursor::new(vec![]);
-		if let Err(e) = asset.write_to(&mut buffer, ImageFormat::Png) {
-			let message = format!("Failed to encode boxart: {e}");
-			tracing::warn!("{message}");
-			return bad_request(message);
-		}
-
-		let mut response = Response::new(Full::new(Bytes::from(buffer.into_inner())));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
 		response
 	}
 
@@ -575,7 +463,14 @@ impl Webserver {
 		response += &format!("<HttpsPort>{}</HttpsPort>", self.webserver_config.port_https);
 		response += &format!("<ExternalPort>{}</ExternalPort>", self.webserver_config.port);
 		response += &format!("<mac>{}</mac>", mac_address.unwrap_or("".to_string()));
-		response += "<MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC>"; // TODO: Check if HEVC is supported, set this to 0 if it is not.
+		// Moonlight reads a nonzero value here as HEVC support, whatever the codec
+		// bits say; Apple clients then ask for HEVC, which this host cannot encode.
+		let hevc_luma_pixels = if self.supported_codecs & SCM_HEVC_MAIN != 0 {
+			1869449984
+		} else {
+			0
+		};
+		response += &format!("<MaxLumaPixelsHEVC>{hevc_luma_pixels}</MaxLumaPixelsHEVC>");
 		response += &format!("<LocalIP>{}</LocalIP>", escape_xml(local_ip));
 		let server_codec_mode_support = self.supported_codecs;
 		response += &format!(
@@ -601,77 +496,6 @@ impl Webserver {
 			.headers_mut()
 			.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
 		response
-	}
-
-	fn pin(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {
-		let unique_id = params
-			.get("uniqueid")
-			.cloned()
-			.map(|id| {
-				id.chars()
-					.filter(|c| c.is_ascii_hexdigit())
-					.take(16)
-					.collect::<String>()
-			})
-			.filter(|id| !id.is_empty())
-			.unwrap_or_else(|| "0123456789ABCDEF".to_string());
-		let content = include_bytes!("../../../assets/pin.html");
-		let html = String::from_utf8_lossy(content);
-		let html = html.replace("{{UNIQUE_ID}}", &unique_id);
-		let mut response = Response::new(Full::new(Bytes::from(html)));
-		response.headers_mut().insert(
-			header::CONTENT_TYPE,
-			HeaderValue::from_static("text/html; charset=UTF-8"),
-		);
-
-		response
-	}
-
-	async fn submit_pin(&self, request: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
-		// Enforce a hard 1 KB limit while reading the body to reject oversized requests early.
-		let body = match Limited::new(request.into_body(), 1024).collect().await {
-			Ok(body) => body.to_bytes(),
-			Err(e) => {
-				tracing::warn!("Failed to read request body: {e}");
-				return bad_request("Bad request.".to_string());
-			},
-		};
-
-		let params: HashMap<String, String> = url::form_urlencoded::parse(&body).into_owned().collect();
-
-		let unique_id = match params.get("uniqueid") {
-			Some(unique_id) => unique_id,
-			None => {
-				tracing::warn!("Missing 'uniqueid' in PIN submission.");
-				return bad_request("Bad request.".to_string());
-			},
-		};
-
-		let pin = match params.get("pin") {
-			Some(pin) => pin,
-			None => {
-				tracing::warn!("Missing 'pin' in PIN submission.");
-				return bad_request("Bad request.".to_string());
-			},
-		};
-
-		let response = self.client_manager.register_pin(unique_id, pin);
-		match response {
-			Ok(()) => {
-				tracing::info!("PIN registered successfully.");
-				match Response::builder()
-					.status(StatusCode::OK)
-					.body(Full::new(Bytes::from("PIN accepted.")))
-				{
-					Ok(response) => response,
-					Err(e) => {
-						tracing::warn!("Failed to create response: {e}");
-						bad_request("Bad request.".to_string())
-					},
-				}
-			},
-			Err(()) => bad_request("Failed to register PIN.".to_string()),
-		}
 	}
 
 	async fn unpair(&self, _params: HashMap<String, String>) -> Response<Full<Bytes>> {
@@ -903,19 +727,34 @@ impl Webserver {
 			},
 		};
 
-		match self
+		let preempted = self
 			.session_manager
-			.update_keys(SessionKeyData {
-				remote_input_key,
+			.preempt_session(SessionKeyData {
+				remote_input_key: remote_input_key.clone(),
 				remote_input_key_id,
 			})
-			.await
-		{
-			Ok(()) => {},
+			.await;
+		match preempted {
+			Ok(true) => {},
+			Ok(false) => {
+				if self
+					.session_manager
+					.update_keys(SessionKeyData {
+						remote_input_key,
+						remote_input_key_id,
+					})
+					.await
+					.is_err()
+				{
+					let message = "Failed to update session keys".to_string();
+					tracing::warn!("{message}");
+					return xml_error(400, &message);
+				}
+			},
 			Err(()) => {
-				let message = "Failed to update session keys".to_string();
+				let message = "Failed to take over the session".to_string();
 				tracing::warn!("{message}");
-				return xml_error(400, &message);
+				return xml_error(503, &message);
 			},
 		}
 
@@ -1049,34 +888,6 @@ fn xml_error(status_code: u16, message: &str) -> Response<Full<Bytes>> {
 	}
 }
 
-const BOXART_WIDTH: u32 = 600;
-const BOXART_HEIGHT: u32 = 801;
-
-fn fit_to_boxart(asset: image::DynamicImage) -> image::DynamicImage {
-	let (w, h) = (asset.width(), asset.height());
-
-	// Already the right aspect ratio (within a small tolerance), return as-is.
-	let target_ratio = BOXART_WIDTH as f64 / BOXART_HEIGHT as f64;
-	let image_ratio = w as f64 / h as f64;
-	if (image_ratio - target_ratio).abs() < 0.01 {
-		return asset;
-	}
-
-	// Scale the image to fit within the box art dimensions while preserving aspect ratio.
-	let scale = f64::min(BOXART_WIDTH as f64 / w as f64, BOXART_HEIGHT as f64 / h as f64);
-	let new_w = (w as f64 * scale).round() as u32;
-	let new_h = (h as f64 * scale).round() as u32;
-	let resized = asset.resize_exact(new_w, new_h, FilterType::Lanczos3);
-
-	// Center the resized image on a transparent canvas.
-	let mut canvas = image::RgbaImage::new(BOXART_WIDTH, BOXART_HEIGHT);
-	let offset_x = (BOXART_WIDTH - new_w) / 2;
-	let offset_y = (BOXART_HEIGHT - new_h) / 2;
-	image::imageops::overlay(&mut canvas, &resized.to_rgba8(), offset_x as i64, offset_y as i64);
-
-	image::DynamicImage::ImageRgba8(canvas)
-}
-
 fn unauthorized(message: &str) -> Response<Full<Bytes>> {
 	Response::builder()
 		.status(StatusCode::UNAUTHORIZED)
@@ -1120,4 +931,45 @@ fn escape_xml(input: impl AsRef<str>) -> String {
 		.replace(">", "&gt;")
 		.replace("\"", "&quot;")
 		.replace("'", "&apos;")
+}
+
+/// Percent-decoded `key=value&...` pairs. Upstream used `url::form_urlencoded`.
+fn parse_query(query: &str) -> HashMap<String, String> {
+	query
+		.split('&')
+		.filter(|pair| !pair.is_empty())
+		.filter_map(|pair| {
+			let (key, value) = pair.split_once('=')?;
+			Some((percent_decode(key), percent_decode(value)))
+		})
+		.collect()
+}
+
+fn percent_decode(value: &str) -> String {
+	let bytes = value.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut index = 0;
+	while index < bytes.len() {
+		match bytes[index] {
+			b'+' => {
+				out.push(b' ');
+				index += 1;
+			},
+			b'%' if index + 2 < bytes.len() => match u8::from_str_radix(&value[index + 1..index + 3], 16) {
+				Ok(byte) => {
+					out.push(byte);
+					index += 3;
+				},
+				Err(_) => {
+					out.push(bytes[index]);
+					index += 1;
+				},
+			},
+			byte => {
+				out.push(byte);
+				index += 1;
+			},
+		}
+	}
+	String::from_utf8_lossy(&out).into_owned()
 }

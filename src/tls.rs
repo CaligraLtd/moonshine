@@ -14,8 +14,6 @@ use rsa::{
 	pkcs8::{EncodePrivateKey, LineEnding},
 };
 
-use crate::config::Config;
-
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
@@ -370,10 +368,7 @@ pub(crate) fn create_certificate() -> Result<(String, String), Box<dyn std::erro
 }
 
 /// Load existing TLS certificate and private key from disk, or create new ones if they don't exist.
-pub fn load_or_create_certificate(config: &Config) -> Result<(String, String), ()> {
-	let cert_path = &config.webserver.certificate;
-	let key_path = &config.webserver.private_key;
-
+pub fn load_or_create_certificate(cert_path: &Path, key_path: &Path) -> Result<(String, String), ()> {
 	if !cert_path.exists() && !key_path.exists() {
 		tracing::info!("No certificate found, creating a new one.");
 

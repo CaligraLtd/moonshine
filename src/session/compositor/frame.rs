@@ -3,9 +3,7 @@
 //! `ExportedFrame` is the single frame-exchange type between the compositor
 //! and the video pipeline. It replaces the PipeWire-based `CapturedFrame`.
 
-use std::os::unix::io::RawFd;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 /// Color space of the compositor output frame.
@@ -95,48 +93,58 @@ impl HdrMetadata {
 	}
 }
 
-/// A compositor frame exported for encoding.
+/// A compositor frame handed to the encoder.
 ///
-/// Plane file descriptors are borrowed references to the compositor's
-/// pre-allocated GBM buffer pool.  The pool lives for the entire streaming
-/// session, so the fds remain valid.  The `consumed` flag prevents the
-/// compositor from recycling a buffer before the encoder finishes reading.
-#[derive(Debug, Clone)]
-pub(crate) struct ExportedFrame {
-	/// Per-plane DMA-BUF metadata.
-	pub planes: Vec<ExportedPlane>,
-	/// DRM format (e.g. Argb8888, Abgr2101010).
-	pub format: u32,
-	/// DRM modifier (e.g. Linear, tiled).
-	pub modifier: u64,
+/// Upstream passed DMA-BUF planes for Vulkan Video to import. Here the
+/// compositor sends its CPU readback, or, once the encoder has asked for it
+/// through the bridge's `dmabuf_wanted` flag, the frame left on the GPU.
+#[derive(Clone, Debug)]
+pub struct ExportedFrame {
+	/// BGRA8 pixels, `stride` bytes per row. Empty when `dmabuf` is set.
+	pub bytes: Arc<Vec<u8>>,
+	/// The frame as a dma-buf the encoder imports itself.
+	pub dmabuf: Option<DmabufFrame>,
+	/// Bytes per row, which may exceed `width * 4`.
+	pub stride: u32,
 	/// Frame width in pixels.
 	pub width: u32,
 	/// Frame height in pixels.
 	pub height: u32,
-	/// Timestamp when the frame was produced by the compositor.
+	/// When the compositor produced it, for the channel-wait statistic.
 	pub created_at: Instant,
-	/// Index of the pre-allocated GBM buffer in the compositor's pool.
-	pub buffer_index: usize,
-	/// Shared flag set to `true` by the encoder after color conversion
-	/// completes, signalling the compositor that this GBM buffer may be
-	/// reused for rendering.
-	pub consumed: Arc<AtomicBool>,
-	/// Color space of the rendered frame.
-	pub color_space: FrameColorSpace,
-	/// Optional HDR metadata from the composited content.
-	pub hdr_metadata: Option<HdrMetadata>,
 }
 
-/// Metadata for a single DMA-BUF plane.
-///
-/// The fd is a borrowed reference (raw fd number) into the compositor's
-/// buffer pool.  It is NOT owned — do not close it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ExportedPlane {
-	/// Raw file descriptor — borrowed from the compositor's buffer pool.
-	pub fd: RawFd,
-	/// Byte offset into the DMA-BUF for this plane.
-	pub offset: u32,
-	/// Row stride in bytes.
+/// A frame that stays on the GPU: a single-plane dma-buf the compositor
+/// rendered into. `buffer_id` names the underlying buffer so an encoder can
+/// import it once and reuse the import; `fd` is valid while the frame lives.
+/// `lease` keeps the buffer reserved until the encoder drops the frame.
+#[derive(Clone)]
+pub struct DmabufFrame {
+	pub buffer_id: u64,
+	pub fd: std::os::fd::RawFd,
+	pub width: u32,
+	pub height: u32,
 	pub stride: u32,
+	pub offset: u32,
+	pub size: u32,
+	pub modifier: u64,
+	/// DRM fourcc of the pixels.
+	pub drm_fourcc: u32,
+	pub lease: Arc<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for DmabufFrame {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("DmabufFrame")
+			.field("buffer_id", &self.buffer_id)
+			.field("fd", &self.fd)
+			.field("width", &self.width)
+			.field("height", &self.height)
+			.field("stride", &self.stride)
+			.field("offset", &self.offset)
+			.field("size", &self.size)
+			.field("modifier", &format_args!("{:#x}", self.modifier))
+			.field("drm_fourcc", &format_args!("{:#x}", self.drm_fourcc))
+			.finish_non_exhaustive()
+	}
 }

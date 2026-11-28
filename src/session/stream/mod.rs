@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
 
@@ -18,9 +17,6 @@ pub struct StreamConfig {
 	/// Configuration for the video stream.
 	pub video: VideoStreamConfig,
 
-	/// Configuration for the audio stream.
-	pub audio: AudioStreamConfig,
-
 	/// Configuration for the control stream.
 	pub control: ControlStreamConfig,
 
@@ -33,7 +29,6 @@ impl Default for StreamConfig {
 		Self {
 			port: 48010,
 			video: Default::default(),
-			audio: Default::default(),
 			control: Default::default(),
 			timeout: 60,
 		}

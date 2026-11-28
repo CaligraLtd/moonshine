@@ -7,7 +7,6 @@ use hyper::{
 	body::Bytes,
 	header::{self, HeaderValue},
 };
-use notify_rust::Notification;
 use tokio::sync::Notify;
 
 use crate::ShutdownReason;
@@ -99,10 +98,10 @@ pub async fn handle_pair_request(
 async fn get_server_cert(
 	_request: Request<hyper::body::Incoming>,
 	mut params: HashMap<String, String>,
-	local_address: Option<SocketAddr>,
+	_local_address: Option<SocketAddr>,
 	server_pem_str: &str,
 	client_manager: &ClientManager,
-	http_port: u16,
+	_http_port: u16,
 	shutdown: &ShutdownManager<ShutdownReason>,
 ) -> Response<Full<Bytes>> {
 	let client_cert = require_param!(params, "clientcert");
@@ -145,6 +144,11 @@ async fn get_server_cert(
 		},
 	};
 
+	if !client_manager.admit_pairing_attempt() {
+		tracing::warn!("Pairing request from {unique_id} refused: too many attempts; try again in a few minutes.");
+		return bad_request("Too many pairing attempts; try again in a few minutes.".to_string());
+	}
+
 	let pin_notifier = {
 		let pending_client = PendingClient {
 			id: unique_id.clone(),
@@ -170,35 +174,26 @@ async fn get_server_cert(
 		notify
 	};
 
-	// Emit a notification, allowing the user to automatically open the PIN page.
-	if let Some(local_address) = local_address {
-		let pin_address = SocketAddr::new(local_address.ip(), http_port);
-		let pin_url = format!("http://{pin_address}/pin?uniqueid={unique_id}");
-		tracing::info!("Waiting for pin to be sent at {pin_url}");
+	// Headless host: no desktop notification and no PIN web page. The pending
+	// request is logged, and `composerctl moonlight pair` submits the PIN over
+	// D-Bus.
+	tracing::info!("Pairing request from {unique_id}; run 'composerctl moonlight pair'");
 
-		let _ = std::thread::Builder::new()
-			.name("pin-notification".to_string())
-			.spawn(move || {
-				Notification::new()
-					.appname("Moonshine")
-					.summary("Received pairing request.")
-					.body(&format!("Open {pin_url} to enter the PIN."))
-					.action("default", "default")
-					.action("open", "Enter PIN")
-					.show()
-					.map_err(|e| tracing::warn!("Failed to show PIN notification: {e}"))?
-					.wait_for_action(|action| {
-						if action != "__closed"
-							&& let Err(e) = open::that(&pin_url)
-						{
-							tracing::warn!(
-								"Couldn't open the PIN page automatically ({e}). Open it manually: {pin_url}"
-							);
-						}
-					});
-
-				Ok::<(), ()>(())
-			});
+	// Development only: a fixed PIN from the environment pairs any client
+	// without an operator, which is how the VM client is driven unattended.
+	// `register_pin` ends in `notify_waiters`, which wakes only tasks already
+	// waiting, so it must run after the select below has started.
+	if let Some(pin) = std::env::var("COMPOSER_MOONLIGHT_PIN")
+		.ok()
+		.filter(|_| cfg!(debug_assertions))
+	{
+		tracing::warn!("COMPOSER_MOONLIGHT_PIN is set; accepting the pairing request with it.");
+		let client_manager = client_manager.clone();
+		let unique_id = unique_id.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+			let _ = client_manager.register_pin(&unique_id, &pin);
+		});
 	}
 
 	tokio::select! {

@@ -31,15 +31,12 @@ pub struct PersistentState {
 
 impl PersistentState {
 	pub(crate) fn new() -> Result<Self, ()> {
-		let path = dirs::data_dir()
-			.ok_or_else(|| tracing::error!("Failed to get data directory."))?
-			.join("moonshine")
-			.join("state.toml");
+		let path = state_directory()?.join("state.json");
 
 		let data = if path.exists() {
 			let serialized =
 				std::fs::read_to_string(&path).map_err(|e| tracing::error!("Failed to read state file: {e}"))?;
-			let data: StateData = toml::from_str(&serialized)
+			let data: StateData = serde_json::from_str(&serialized)
 				.map_err(|e| tracing::error!("Failed to parse state file at '{}': {e}", path.display()))?;
 
 			tracing::debug!("Successfully loaded state from {:?}", path);
@@ -80,7 +77,7 @@ impl PersistentState {
 
 		std::fs::write(
 			&self.path,
-			toml::to_string_pretty(&*data).map_err(|e| tracing::warn!("Failed to serialize state: {e}"))?,
+			serde_json::to_string_pretty(&*data).map_err(|e| tracing::warn!("Failed to serialize state: {e}"))?,
 		)
 		.map_err(|e| tracing::warn!("Failed to save state file: {e}"))
 	}
@@ -137,14 +134,57 @@ impl PersistentState {
 		Ok(inserted)
 	}
 
-	// pub fn remove_client(&self, client: String) -> Result<bool, ()> {
-	// 	let mut data = self.data.write().map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
-	// 	if !data.clients.contains(&client) {
-	// 		tracing::error!("Failed to remove client ('{client}'), client doesn't exist.");
-	// 		return Ok(false);
-	// 	}
-	// 	data.clients.shift_remove(&client);
-	// 	self.save()?;
-	// 	Ok(true)
-	// }
+	pub(crate) fn client_ids(&self) -> Result<Vec<String>, ()> {
+		let data = self
+			.data
+			.read()
+			.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+		let mut ids: Vec<String> = data.clients.iter().cloned().collect();
+		ids.sort();
+		Ok(ids)
+	}
+
+	/// Forget a client id. The certificate fingerprints stay: a paired
+	/// certificate is not tied to one id on the wire, and the next pairing
+	/// with the same certificate is accepted without a PIN by
+	/// `has_paired_cert`. Remove those too so an unpaired device must pair
+	/// again from scratch.
+	pub(crate) fn remove_client(&self, client: &str) -> Result<bool, ()> {
+		let removed = {
+			let mut data = self
+				.data
+				.write()
+				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+			data.clients.remove(client)
+		};
+		if removed {
+			self.save()?;
+		}
+		Ok(removed)
+	}
+
+	pub(crate) fn remove_all_paired_certs(&self) -> Result<(), ()> {
+		{
+			let mut data = self
+				.data
+				.write()
+				.map_err(|poison| tracing::error!("RwLock poisoned: {poison}"))?;
+			data.paired_certs.clear();
+		}
+		self.save()
+	}
+}
+
+/// `$XDG_CONFIG_HOME/composer/moonlight/`, matching where the RDP backend keeps
+/// its identity. Upstream used `dirs::data_dir()/moonshine/`.
+pub(crate) fn state_directory() -> Result<PathBuf, ()> {
+	let base = match std::env::var_os("XDG_CONFIG_HOME") {
+		Some(value) if !value.is_empty() => PathBuf::from(value),
+		_ => {
+			let home =
+				std::env::var_os("HOME").ok_or_else(|| tracing::error!("Neither XDG_CONFIG_HOME nor HOME is set."))?;
+			PathBuf::from(home).join(".config")
+		},
+	};
+	Ok(base.join("composer").join("moonlight"))
 }

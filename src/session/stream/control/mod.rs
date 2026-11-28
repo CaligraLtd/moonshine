@@ -7,7 +7,6 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
-use self::input::gamepad::GamepadConfig;
 use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
@@ -17,7 +16,6 @@ use crate::session::compositor::{
 	input::CompositorInputEvent,
 };
 use crate::session::manager::SessionShutdownReason;
-use crate::session::stream::audio::AudioStartHandle;
 use crate::session::stream::video::VideoStreamHandle;
 
 mod feedback;
@@ -29,17 +27,11 @@ pub(crate) mod input;
 pub struct ControlStreamConfig {
 	/// Port to use for streaming control data.
 	pub port: u16,
-
-	/// Configuration for gamepad input remapping (e.g. hold-to-Home).
-	pub gamepad: GamepadConfig,
 }
 
 impl Default for ControlStreamConfig {
 	fn default() -> Self {
-		Self {
-			port: 47999,
-			gamepad: GamepadConfig::default(),
-		}
+		Self { port: 47999 }
 	}
 }
 
@@ -291,7 +283,7 @@ impl ControlStream {
 		input_tx: calloop::channel::Sender<CompositorInputEvent>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
-		let input_handler = InputHandler::new(input_tx, stop_session_manager.clone(), config.gamepad.clone())?;
+		let input_handler = InputHandler::new(input_tx, stop_session_manager.clone())?;
 
 		let socket_address = SocketAddr::new(
 			address
@@ -323,7 +315,6 @@ impl ControlStream {
 		stream_timeout: u64,
 		context: ControlStreamContext,
 		video_handle: VideoStreamHandle,
-		audio_trigger: AudioStartHandle,
 		hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	) {
 		let Self {
@@ -337,7 +328,6 @@ impl ControlStream {
 				stream_timeout,
 				host,
 				video_handle,
-				audio_trigger,
 				context,
 				input_handler,
 				stop_session_manager,
@@ -451,7 +441,6 @@ async fn run_control_loop(
 	stream_timeout: u64,
 	mut host: Host,
 	video_handle: VideoStreamHandle,
-	audio_trigger: AudioStartHandle,
 	context: ControlStreamContext,
 	input_handler: InputHandler,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
@@ -464,12 +453,11 @@ async fn run_control_loop(
 	let mut stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
 
 	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
+	let (_feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
 	let mut send_hdr_mode = false;
-	let mut audio_triggered = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
 
@@ -503,8 +491,12 @@ async fn run_control_loop(
 				connected_peer = Some(peer_id);
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
+				// The client is gone. End the session rather than waiting out the
+				// ping timeout: the next client launches afresh and negotiates its
+				// own resolution and codec instead of inheriting this one's.
 				if connected_peer == Some(peer_id) {
-					connected_peer = None;
+					tracing::info!("Client disconnected from the control stream; stopping the session.");
+					break;
 				}
 			},
 			Ok(Some(Event::Receive { ref packet, .. })) => {
@@ -558,17 +550,13 @@ async fn run_control_loop(
 					},
 					ControlMessage::StartB => {
 						video_handle.trigger();
-						if !audio_triggered {
-							audio_trigger.trigger();
-							audio_triggered = true;
-						}
 						send_hdr_mode = context.hdr;
 					},
 					ControlMessage::Ping => {
 						stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(stream_timeout);
 					},
 					ControlMessage::InputData(event) => {
-						let _ = input_handler.handle_raw_input(event, feedback_tx.clone()).await;
+						let _ = input_handler.handle_raw_input(event).await;
 					},
 					ControlMessage::HdrMode => {
 						tracing::info!("Received HdrMode toggle from client");

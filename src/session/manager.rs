@@ -12,7 +12,6 @@ use crate::session::SessionKeys;
 use crate::session::SessionKeysSender;
 use crate::session::SessionState;
 use crate::session::compositor::CompositorConfig;
-use crate::session::stream::audio::AudioStreamConfig;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::control::ControlStreamConfig;
 use crate::session::stream::video::VideoStreamConfig;
@@ -54,7 +53,11 @@ struct SessionManagerInner {
 	video_config: VideoStreamConfig,
 
 	/// Configuration for the audio stream.
-	audio_config: AudioStreamConfig,
+	/// Handed to the one session at a time this host serves.
+	bridge: crate::session::compositor::SessionBridge,
+
+	/// Opens the encoder of each session's video stream.
+	encoders: Arc<dyn crate::session::stream::video::encoder::EncoderFactory>,
 
 	/// Configuration for the control stream.
 	control_config: ControlStreamConfig,
@@ -66,7 +69,6 @@ struct SessionManagerInner {
 	stream_timeout: u64,
 
 	/// Whether to inhibit system sleep while a session is active.
-	inhibit_sleep: bool,
 
 	/// The currently active session, if any.
 	session: Option<SessionState>,
@@ -81,7 +83,6 @@ struct SessionManagerInner {
 
 	/// Stream contexts received via RTSP ANNOUNCE, consumed by `start_session`.
 	video_stream_context: Option<VideoStreamContext>,
-	audio_stream_context: Option<AudioStreamContext>,
 
 	/// Broadcast sender for per-frame encoding statistics.
 	stats_tx: tokio::sync::broadcast::Sender<FrameStats>,
@@ -111,13 +112,17 @@ struct SessionManagerInner {
 
 impl SessionManagerInner {
 	fn reset_session(&mut self) {
+		// Every teardown path ends here, so this is where the host learns the
+		// session is over (before a takeover's launch, on the same channel).
+		if self.session.is_some() {
+			self.bridge.session_ended();
+		}
 		if let Some(handle) = self.stop_watcher.take() {
 			handle.abort();
 		}
 		self.session = None;
 		self.keys_tx = None;
 		self.video_stream_context = None;
-		self.audio_stream_context = None;
 		self.video_start_notify = None;
 		self.audio_start_notify = None;
 		self.stop = ShutdownManager::new();
@@ -151,11 +156,11 @@ impl SessionManager {
 	pub fn new(
 		compositor_config: CompositorConfig,
 		video_config: VideoStreamConfig,
-		audio_config: AudioStreamConfig,
+		bridge: crate::session::compositor::SessionBridge,
+		encoders: Arc<dyn crate::session::stream::video::encoder::EncoderFactory>,
 		control_config: ControlStreamConfig,
 		address: String,
 		stream_timeout: u64,
-		inhibit_sleep: bool,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let trigger_token = shutdown.trigger_shutdown_token(ShutdownReason::SessionManagerShutdown);
@@ -166,16 +171,15 @@ impl SessionManager {
 		let inner = SessionManagerInner {
 			compositor_config,
 			video_config,
-			audio_config,
 			control_config,
 			address,
 			stream_timeout,
-			inhibit_sleep,
+			bridge,
+			encoders,
 			session: None,
 			stop: ShutdownManager::new(),
 			keys_tx: None,
 			video_stream_context: None,
-			audio_stream_context: None,
 			stats_tx: tokio::sync::broadcast::channel(256).0,
 			stop_watcher: None,
 			video_start_notify: None,
@@ -224,14 +228,13 @@ impl SessionManager {
 	pub async fn set_stream_context(
 		&self,
 		video_stream_context: VideoStreamContext,
-		audio_stream_context: AudioStreamContext,
+		_audio_stream_context: AudioStreamContext,
 	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
 		match guard.session.as_ref() {
 			Some(SessionState::Launched(_)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				guard.video_stream_context = Some(video_stream_context);
-				guard.audio_stream_context = Some(audio_stream_context);
 				Ok(())
 			},
 			Some(SessionState::Initialized(_)) => {
@@ -283,20 +286,22 @@ impl SessionManager {
 
 		let compositor_config = guard.compositor_config.clone();
 		let video_config = guard.video_config.clone();
-		let audio_config = guard.audio_config.clone();
 		let control_config = guard.control_config.clone();
 		let address = guard.address.clone();
 		let stop = guard.stop.clone();
 		let stats_tx = guard.stats_tx.clone();
+		let bridge = guard.bridge.clone();
+		let encoders = guard.encoders.clone();
 		let session = InitializedSession::new(
 			compositor_config,
 			video_config,
-			audio_config,
 			control_config,
 			address,
 			context,
 			stop,
 			stats_tx,
+			bridge,
+			encoders,
 		)
 		.await?;
 		guard.session = Some(SessionState::Initialized(session));
@@ -354,14 +359,11 @@ impl SessionManager {
 	/// Returns `Ok(())` only after all three streams (video, audio, control) are
 	/// successfully constructed. Returns `Err(())` if any stream fails to initialize.
 	pub async fn start_session(&self) -> Result<(), ()> {
-		let (launched, video_stream_context, audio_stream_context, stop) = {
+		let (launched, video_stream_context, stop) = {
 			let mut guard = self.inner.lock().await;
 			let video_stream_context = guard.video_stream_context.take();
-			let audio_stream_context = guard.audio_stream_context.take();
 			match guard.session.take() {
-				Some(SessionState::Launched(launched)) => {
-					(launched, video_stream_context, audio_stream_context, guard.stop.clone())
-				},
+				Some(SessionState::Launched(launched)) => (launched, video_stream_context, guard.stop.clone()),
 				Some(SessionState::Initialized(session)) => {
 					guard.session = Some(SessionState::Initialized(session));
 					tracing::warn!("StartSession rejected: session not yet launched");
@@ -391,29 +393,17 @@ impl SessionManager {
 		let video_stream_context = video_stream_context.ok_or_else(|| {
 			tracing::error!("VideoStreamContext not set");
 		})?;
-		let audio_stream_context = audio_stream_context.ok_or_else(|| {
-			tracing::error!("AudioStreamContext not set");
-		})?;
-
 		tracing::info!("Starting session streams.");
 		let mut guard = self.inner.lock().await;
 		let video_config = guard.video_config.clone();
 		let stream_timeout = guard.stream_timeout;
 		match launched
-			.start(
-				video_config,
-				stream_timeout,
-				video_stream_context,
-				audio_stream_context,
-				stop,
-				guard.inhibit_sleep,
-			)
+			.start(video_config, stream_timeout, video_stream_context, stop)
 			.await
 		{
-			Ok((active, video_notify, audio_notify)) => {
+			Ok((active, video_notify)) => {
 				guard.session = Some(SessionState::Active(active));
 				guard.video_start_notify = Some(video_notify);
-				guard.audio_start_notify = Some(audio_notify);
 				Ok(())
 			},
 			Err(()) => {
@@ -446,6 +436,30 @@ impl SessionManager {
 		wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await?;
 		tracing::info!("Session stopped by user, waiting for new session.");
 		Ok(())
+	}
+
+	/// A client asked to resume while a session is active. That client is
+	/// either another device or a reconnecting one whose old streams are
+	/// stale either way, so take the session over: stop it and launch a fresh
+	/// one under the resuming client's keys. Returns `false` when there was
+	/// nothing to take over, in which case the caller resumes as usual.
+	pub async fn preempt_session(&self, keys: SessionKeyData) -> Result<bool, ()> {
+		let context = {
+			let guard = self.inner.lock().await;
+			match guard.session.as_ref() {
+				Some(SessionState::Active(active)) => active.context().clone(),
+				_ => return Ok(false),
+			}
+		};
+		tracing::info!("A client is taking over the active session; restarting it for the new client.");
+		self.stop_session().await?;
+		let context = SessionContext {
+			keys: SessionKeys::new(keys.remote_input_key, keys.remote_input_key_id),
+			..context
+		};
+		self.initialize_session(context).await?;
+		self.launch_session().await?;
+		Ok(true)
 	}
 
 	/// Update the session keys for the active session.

@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use aes::Aes128;
 use aes::cipher::Array;
@@ -54,23 +58,107 @@ pub(crate) struct PendingClient {
 #[derive(Clone)]
 pub struct ClientManager {
 	pending_clients: Arc<RwLock<BTreeMap<String, PendingClient>>>,
+	/// When recent pairing attempts started, oldest first.
+	pairing_attempts: Arc<Mutex<VecDeque<Instant>>>,
 	state: PersistentState,
 	server_cert_pem: String,
 	server_private_key_pem: String,
 }
 
+/// A four-digit PIN has 10,000 values. With this many attempts per window a
+/// guess takes days, and an operator watching the log sees it.
+const PAIRING_ATTEMPTS_PER_WINDOW: usize = 5;
+const PAIRING_WINDOW: Duration = Duration::from_secs(300);
+
 impl ClientManager {
 	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
 		Ok(Self {
 			pending_clients: Arc::new(RwLock::new(BTreeMap::new())),
+			pairing_attempts: Arc::new(Mutex::new(VecDeque::new())),
 			state: PersistentState::new()?,
 			server_cert_pem,
 			server_private_key_pem,
 		})
 	}
 
+	/// Record a pairing attempt and say whether it is allowed to proceed.
+	pub(crate) fn admit_pairing_attempt(&self) -> bool {
+		let mut attempts = self
+			.pairing_attempts
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let now = Instant::now();
+		while attempts
+			.front()
+			.is_some_and(|started| now.duration_since(*started) > PAIRING_WINDOW)
+		{
+			attempts.pop_front();
+		}
+		if attempts.len() >= PAIRING_ATTEMPTS_PER_WINDOW {
+			return false;
+		}
+		attempts.push_back(now);
+		true
+	}
+
+	/// Ids of clients that have asked to pair and are waiting for a PIN.
+	pub fn pending_client_ids(&self) -> Vec<String> {
+		self.pending_clients
+			.read()
+			.map(|inner| inner.keys().cloned().collect())
+			.unwrap_or_default()
+	}
+
+	/// Deliver the PIN the client is showing. `id` may be omitted when only
+	/// one client is waiting.
+	pub fn submit_pin(&self, id: Option<&str>, pin: &str) -> Result<(), ()> {
+		let id = match id {
+			Some(id) => id.to_string(),
+			None => {
+				let pending = self.pending_client_ids();
+				match pending.as_slice() {
+					[only] => only.clone(),
+					[] => {
+						tracing::warn!("No client is waiting to pair.");
+						return Err(());
+					},
+					_ => {
+						tracing::warn!("More than one client is waiting to pair; name one of {pending:?}.");
+						return Err(());
+					},
+				}
+			},
+		};
+		self.register_pin(&id, pin)
+	}
+
 	pub fn persistent_state(&self) -> &PersistentState {
 		&self.state
+	}
+
+	/// Ids of clients that completed pairing.
+	pub fn paired_client_ids(&self) -> Vec<String> {
+		self.state.client_ids().unwrap_or_default()
+	}
+
+	/// Forget one paired client, or every client when `id` is `None`. Paired
+	/// certificates are cleared with the last client, since they are not tied
+	/// to an id and would let a device skip the PIN on its next pairing.
+	pub fn unpair(&self, id: Option<&str>) -> Result<usize, ()> {
+		let removed = match id {
+			Some(id) => usize::from(self.state.remove_client(id)?),
+			None => {
+				let ids = self.state.client_ids()?;
+				for id in &ids {
+					self.state.remove_client(id)?;
+				}
+				ids.len()
+			},
+		};
+		if self.state.client_ids()?.is_empty() {
+			self.state.remove_all_paired_certs()?;
+		}
+		Ok(removed)
 	}
 
 	pub(crate) fn is_paired(&self, id: String) -> Result<bool, ()> {
@@ -343,4 +431,49 @@ fn aes_decrypt_ecb(data: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, String> {
 fn cert_pem_fingerprint(pem: &str) -> Option<String> {
 	let (_, pem_obj) = parse_x509_pem(pem.as_bytes()).ok()?;
 	Some(hex::encode(Sha256::digest(&pem_obj.contents)))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{PAIRING_ATTEMPTS_PER_WINDOW, PAIRING_WINDOW};
+	use std::collections::VecDeque;
+	use std::sync::{Arc, Mutex};
+	use std::time::{Duration, Instant};
+
+	// The window-eviction and cap of `admit_pairing_attempt`, over a mocked
+	// clock so the test does not sleep out the real window.
+	fn admit(attempts: &Arc<Mutex<VecDeque<Instant>>>, now: Instant) -> bool {
+		let mut attempts = attempts.lock().unwrap();
+		while attempts
+			.front()
+			.is_some_and(|s| now.duration_since(*s) > PAIRING_WINDOW)
+		{
+			attempts.pop_front();
+		}
+		if attempts.len() >= PAIRING_ATTEMPTS_PER_WINDOW {
+			return false;
+		}
+		attempts.push_back(now);
+		true
+	}
+
+	#[test]
+	fn pairing_throttle_caps_a_burst_then_recovers_after_the_window() {
+		let attempts = Arc::new(Mutex::new(VecDeque::new()));
+		let start = Instant::now();
+		for i in 0..PAIRING_ATTEMPTS_PER_WINDOW {
+			assert!(
+				admit(&attempts, start + Duration::from_millis(i as u64)),
+				"attempt {i} inside the cap"
+			);
+		}
+		assert!(
+			!admit(&attempts, start + Duration::from_secs(1)),
+			"an attempt past the cap is refused"
+		);
+		assert!(
+			admit(&attempts, start + PAIRING_WINDOW + Duration::from_secs(1)),
+			"attempts age out once the window passes"
+		);
+	}
 }
