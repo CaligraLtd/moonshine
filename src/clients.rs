@@ -137,6 +137,10 @@ impl ClientManager {
 	/// Deliver the PIN the client is showing. `id` may be omitted when only
 	/// one client is waiting.
 	pub fn submit_pin(&self, id: Option<&str>, pin: &str) -> Result<(), ()> {
+		if !is_valid_pin(pin) {
+			tracing::warn!("Received a PIN that is not 4 digits.");
+			return Err(());
+		}
 		let id = match id {
 			Some(id) => id.to_string(),
 			None => {
@@ -367,6 +371,11 @@ impl ClientManager {
 	}
 }
 
+/// Whether `pin` has the form of a Moonlight PIN: 4 digits.
+pub fn is_valid_pin(pin: &str) -> bool {
+	pin.len() == 4 && pin.chars().all(|c| c.is_ascii_digit())
+}
+
 fn create_key(salt: &[u8; 16], pin: &str) -> Result<[u8; 16], String> {
 	let mut key = Vec::with_capacity(salt.len() + pin.len());
 	key.extend(salt);
@@ -502,7 +511,7 @@ fn cert_pem_fingerprint(pem: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-	use super::{PAIRING_ATTEMPTS_PER_WINDOW, PAIRING_WINDOW};
+	use super::{PAIRING_ATTEMPTS_PER_WINDOW, PAIRING_WINDOW, is_valid_pin};
 	use std::collections::VecDeque;
 	use std::sync::{Arc, Mutex};
 	use std::time::{Duration, Instant};
@@ -645,5 +654,14 @@ mod tests {
 		assert!(refreshed_at > almost_expired);
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn only_four_digits_are_a_pin() {
+		assert!(is_valid_pin("0123"));
+		assert!(!is_valid_pin("123"));
+		assert!(!is_valid_pin("12345"));
+		assert!(!is_valid_pin("12a4"));
+		assert!(!is_valid_pin("\u{661}\u{662}\u{663}\u{664}"));
 	}
 }
