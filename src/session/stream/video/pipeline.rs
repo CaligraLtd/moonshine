@@ -39,11 +39,11 @@ impl VideoPipeline {
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
 		keys_rx: SessionKeysReceiver,
-		packet_tx: mpsc::Sender<ShardBatch>,
+		packet_tx: mpsc::Sender<(u32, ShardBatch)>,
 		_idr_tx: broadcast::Sender<()>,
 		idr_rx: broadcast::Receiver<()>,
 		invalidate_rx: broadcast::Receiver<(u32, u32)>,
-		reset_rx: broadcast::Receiver<()>,
+		reset_rx: broadcast::Receiver<u32>,
 		loss: Arc<super::link::LossReports>,
 		stop: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
@@ -88,10 +88,10 @@ fn run(
 	config: VideoStreamConfig,
 	context: VideoStreamContext,
 	keys_rx: SessionKeysReceiver,
-	packet_tx: mpsc::Sender<ShardBatch>,
+	packet_tx: mpsc::Sender<(u32, ShardBatch)>,
 	mut idr_rx: broadcast::Receiver<()>,
 	mut invalidate_rx: broadcast::Receiver<(u32, u32)>,
-	mut reset_rx: broadcast::Receiver<()>,
+	mut reset_rx: broadcast::Receiver<u32>,
 	loss: Arc<super::link::LossReports>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	mut start_rx: watch::Receiver<bool>,
@@ -145,6 +145,7 @@ fn run(
 
 	let mut frame_number = 0u32;
 	let mut sequence_number = 0u32;
+	let mut reset_epoch = 0u32;
 	let epoch = Instant::now();
 	// A summary line every few seconds, so a stalled or slow stream shows up
 	// in the log without a client-side overlay.
@@ -184,14 +185,21 @@ fn run(
 
 		// A reset means a client reconnected: restart the numbering and send a
 		// keyframe, or it decodes into garbage.
-		match reset_rx.try_recv() {
-			Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_)) => {
-				frame_number = 0;
-				sequence_number = 0;
-				encoder.request_keyframe();
-				key_frame_due = true;
-			},
-			Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {},
+		let mut pending_reset = None;
+		loop {
+			match reset_rx.try_recv() {
+				Ok(epoch) => pending_reset = Some(epoch),
+				// The newest epoch is still queued; the next try_recv returns it.
+				Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+				Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
+			}
+		}
+		if let Some(epoch) = pending_reset {
+			frame_number = 0;
+			sequence_number = 0;
+			reset_epoch = epoch;
+			encoder.request_keyframe();
+			key_frame_due = true;
 		}
 
 		match idr_rx.try_recv() {
@@ -409,7 +417,7 @@ fn run(
 		if coded_soft {
 			soft.sent(batch.as_bytes().len());
 		}
-		if packet_tx.blocking_send(batch).is_err() {
+		if packet_tx.blocking_send((reset_epoch, batch)).is_err() {
 			tracing::debug!("Packet handler is gone; stopping the encoder.");
 			break;
 		}
