@@ -17,8 +17,14 @@ use tokio::sync::Semaphore;
 const MAX_CONCURRENT_RTSP_CONNECTIONS: usize = 32;
 const MAX_RTSP_MESSAGE_BYTES: usize = 64 * 1024;
 const RTSP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for receiving one whole request, so a client cannot keep a
+/// connection permit by sending a byte just inside each read timeout.
+const RTSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_VIDEO_DIMENSION: u32 = 16384;
-const MIN_VIDEO_PACKET_SIZE: usize = 17;
+/// Below this the 16-byte NV video header leaves almost no payload, and a
+/// frame splits into so many shards that packetizing it costs the host more
+/// than the client sends.
+const MIN_VIDEO_PACKET_SIZE: usize = 200;
 const MAX_VIDEO_PACKET_SIZE: usize = 65000;
 
 use crate::ShutdownReason;
@@ -34,6 +40,32 @@ use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
+
+/// Read one chunk of a request, failing once `deadline` passes, however many
+/// earlier reads succeeded.
+async fn read_rtsp_chunk<R: tokio::io::AsyncRead + Unpin>(
+	reader: &mut R,
+	buffer: &mut [u8],
+	deadline: tokio::time::Instant,
+) -> std::io::Result<usize> {
+	let read_deadline = deadline.min(tokio::time::Instant::now() + RTSP_IO_TIMEOUT);
+	tokio::time::timeout_at(read_deadline, reader.read(buffer))
+		.await
+		.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "RTSP request deadline exceeded"))?
+}
+
+/// Replace every occurrence of `from` in `haystack` with `to`.
+fn replace_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+	let mut result = Vec::with_capacity(haystack.len());
+	let mut rest = haystack;
+	while let Some(position) = rest.windows(from.len()).position(|window| window == from) {
+		result.extend_from_slice(&rest[..position]);
+		result.extend_from_slice(to);
+		rest = &rest[position + from.len()..];
+	}
+	result.extend_from_slice(rest);
+	result
+}
 
 #[repr(u8)]
 enum ServerCapabilities {
@@ -333,6 +365,10 @@ impl RtspServer {
 			},
 		};
 		let fps = match get_sdp_attribute(&sdp_session, "x-nv-video[0].maxFPS") {
+			Ok(0) => {
+				tracing::warn!("Rejected zero x-nv-video[0].maxFPS in SDP session.");
+				return rtsp_response(cseq, request.version(), rtsp_types::StatusCode::BadRequest);
+			},
 			Ok(fps) => fps,
 			Err(()) => {
 				tracing::warn!("Failed to parse xx-nv-video[0].maxFPS in SDP session.");
@@ -544,18 +580,19 @@ impl RtspServer {
 			return Ok(());
 		}
 
-		let mut message_buffer = String::new();
+		let mut message_buffer = Vec::new();
+		let deadline = tokio::time::Instant::now() + RTSP_REQUEST_TIMEOUT;
 
 		let message = loop {
 			let mut buffer = [0u8; 2048];
-			let bytes_read = match tokio::time::timeout(RTSP_IO_TIMEOUT, connection.read(&mut buffer)).await {
-				Ok(Ok(bytes_read)) => bytes_read,
-				Ok(Err(e)) => {
-					tracing::warn!("Failed to read from connection '{}': {}", address, e);
+			let bytes_read = match read_rtsp_chunk(&mut connection, &mut buffer, deadline).await {
+				Ok(bytes_read) => bytes_read,
+				Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+					tracing::warn!("Timed out reading RTSP request from '{}'", address);
 					return Err(());
 				},
-				Err(_) => {
-					tracing::warn!("Timed out reading RTSP request from '{}'", address);
+				Err(e) => {
+					tracing::warn!("Failed to read from connection '{}': {}", address, e);
 					return Err(());
 				},
 			};
@@ -567,16 +604,13 @@ impl RtspServer {
 				tracing::warn!("Rejected oversized RTSP request from '{}'", address);
 				return Err(());
 			}
-			message_buffer.push_str(
-				std::str::from_utf8(&buffer[..bytes_read])
-					.map_err(|e| tracing::warn!("Failed to convert message to string: {e}"))?,
-			);
+			message_buffer.extend_from_slice(&buffer[..bytes_read]);
 
 			// Hacky workaround to fix rtsp_types parsing SETUP/PLAY requests from Moonlight.
-			let message_buffer = message_buffer.replace("streamid", "rtsp://localhost?streamid");
-			let message_buffer = message_buffer.replace("PLAY /", "PLAY rtsp://localhost/");
+			let message_buffer = replace_bytes(&message_buffer, b"streamid", b"rtsp://localhost?streamid");
+			let message_buffer = replace_bytes(&message_buffer, b"PLAY /", b"PLAY rtsp://localhost/");
 
-			tracing::trace!("Request: {}", message_buffer);
+			tracing::trace!("Request: {}", String::from_utf8_lossy(&message_buffer));
 			let result = rtsp_types::Message::parse(&message_buffer);
 
 			break match result {
@@ -682,4 +716,36 @@ fn get_sdp_attribute<F: FromStr>(sdp_session: &sdp_types::Session, attribute: &s
 		.trim()
 		.parse()
 		.map_err(|_| tracing::warn!("Attribute {attribute} can't be parsed."))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn partial_reads_do_not_reset_request_deadline() {
+		let (mut reader, mut writer) = tokio::io::duplex(16);
+		writer.write_all(b"RT").await.unwrap();
+		let mut buffer = [0u8; 16];
+		let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+
+		assert_eq!(read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap(), 2);
+		let error = read_rtsp_chunk(&mut reader, &mut buffer, deadline).await.unwrap_err();
+		assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+	}
+
+	#[test]
+	fn replace_bytes_matches_str_replace() {
+		let text = "PLAY / RTSP/1.0\r\nstreamid=0 streamid=1\r\n";
+		let replaced = replace_bytes(text.as_bytes(), b"streamid", b"rtsp://localhost?streamid");
+		assert_eq!(
+			replaced,
+			text.replace("streamid", "rtsp://localhost?streamid").as_bytes()
+		);
+		assert_eq!(replace_bytes(b"no match", b"PLAY /", b"x"), b"no match");
+		assert_eq!(
+			replace_bytes(&[0xff, b'P', b'L', b'A', b'Y', b' ', b'/'], b"PLAY /", b"Y"),
+			[0xff, b'Y']
+		);
+	}
 }
